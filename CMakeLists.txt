@@ -57,6 +57,9 @@ endif()
 target_compile_options(search PRIVATE $<$<COMPILE_LANGUAGE:CXX>:
     -O3
     -fvisibility=hidden
+    # The SIMD convolution kernels are compiled for AVX2 / AVX-512 with function target attributes.
+    # Forbid fused multiply-add so they perform the same multiply-then-add as the scalar loop.
+    -ffp-contract=off
 >)
 
 # Link in the OpenMP libraries if they are found.  As of cmake 3.9, it handles setting

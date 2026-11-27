@@ -23,6 +23,15 @@ Image convolve_image_gpu(Image& img, Image& psf);
 Image convolve_image(Image& img, Image& psf, bool allow_gpu = true);
 Image square_psf_values(Image& given_psf);
 
+// Which implementation convolve_image_cpu uses for interior pixels. "auto" picks the widest
+// kernel the running CPU supports (AVX-512, then AVX2) and falls back to the scalar loop.
+// Border pixels, row tails and non-square PSFs always use the scalar reference loop.
+// Set with set_convolve_simd() or the KBMOD_CONVOLVE_SIMD environment variable
+// ("auto", "scalar", "avx2", "avx512"). Every kernel produces the same bits as the scalar loop.
+void set_convolve_simd(const std::string& mode);
+std::string get_convolve_simd();  // The kernel in use: "scalar", "avx2" or "avx512".
+int get_convolve_simd_lanes();    // Output pixels per SIMD register for that kernel (1, 8 or 16).
+
 // Functions for psi and phi generation.
 Image generate_psi(Image& sci, Image& var, Image& psf, bool allow_gpu = true);
 Image generate_phi(Image& var, Image& psf, bool allow_gpu = true);

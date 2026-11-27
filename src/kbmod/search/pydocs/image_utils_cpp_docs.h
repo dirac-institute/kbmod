@@ -114,6 +114,44 @@ static const auto DOC_image_utils_generate_phi = R"doc(
       A numpy array the same shape as the input image.
   )doc";
 
+static const auto DOC_image_utils_set_convolve_simd = R"doc(
+  Choose the kernel that `convolve_image_cpu` uses for interior pixels.
+
+  Every kernel returns the same bits as the scalar loop. Image borders,
+  row tails and non-square PSFs always use the scalar loop. The setting
+  can also be given with the KBMOD_CONVOLVE_SIMD environment variable.
+
+  Parameters
+  ----------
+  mode : `str`
+      One of "auto" (the widest kernel this CPU supports; the default),
+      "scalar", "avx2" or "avx512".
+
+  Raises
+  ------
+  Raises a ``RuntimeError`` if the mode is unknown or the CPU does not
+  support the requested kernel.
+  )doc";
+
+static const auto DOC_image_utils_get_convolve_simd = R"doc(
+  The kernel that `convolve_image_cpu` uses for interior pixels.
+
+  Returns
+  -------
+  kernel : `str`
+      One of "scalar", "avx2" or "avx512".
+  )doc";
+
+static const auto DOC_image_utils_get_convolve_simd_lanes = R"doc(
+  The number of output pixels the convolution kernel in use computes
+  per SIMD register.
+
+  Returns
+  -------
+  lanes : `int`
+      1 for the scalar loop, 8 for AVX2 and 16 for AVX-512.
+  )doc";
+
 } /* namespace pydocs */
 
 #endif /* IMAGE_UTILS_CPP_DOCS_H_ */
