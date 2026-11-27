@@ -9,6 +9,7 @@ Object Search
 
    configuration
    run_search_referenceapi
+   prepared_search
    search_referenceapi
    results
    trajectory_explorer

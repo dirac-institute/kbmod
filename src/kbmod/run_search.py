@@ -58,11 +58,16 @@ def configure_kb_search_stack(search, config):
         search.set_start_bounds_x(config["x_pixel_bounds"][0], config["x_pixel_bounds"][1])
     elif config["x_pixel_buffer"] and config["x_pixel_buffer"] > 0:
         search.set_start_bounds_x(-config["x_pixel_buffer"], width + config["x_pixel_buffer"])
+    else:
+        # The StackSearch default. Set explicitly so a reused search cannot keep a previous search's bounds.
+        search.set_start_bounds_x(0, width)
 
     if config["y_pixel_bounds"] and len(config["y_pixel_bounds"]) == 2:
         search.set_start_bounds_y(config["y_pixel_bounds"][0], config["y_pixel_bounds"][1])
     elif config["y_pixel_buffer"] and config["y_pixel_buffer"] > 0:
         search.set_start_bounds_y(-config["y_pixel_buffer"], height + config["y_pixel_buffer"])
+    else:
+        search.set_start_bounds_y(0, height)
 
     # Set the results per pixel.
     search.set_results_per_pixel(config["results_per_pixel"])
@@ -360,7 +365,7 @@ class SearchRunner:
         # Return the extracted and unfiltered results.
         return keep
 
-    def do_core_search(self, config, stack, trj_generator):
+    def do_core_search(self, config, stack, trj_generator, prepared=None):
         """Performs search on the GPU.
 
         Parameters
@@ -371,6 +376,9 @@ class SearchRunner:
             The stack of image data.
         trj_generator : `TrajectoryGenerator`
             The object to generate the candidate trajectories for each pixel.
+        prepared : `PreparedSearch`, optional
+            A psi/phi preparation shared with other searches of the same effective stack.
+            When None (the default) a new `StackSearch` is built and deleted, as before.
 
         Returns
         -------
@@ -384,13 +392,18 @@ class SearchRunner:
             raise ValueError("Insufficient GPU memory to conduct the search.")
 
         # Create the search object which will hold intermediate data and results.
-        search = kb.StackSearch(
-            stack.sci,
-            stack.var,
-            stack.psfs,
-            stack.zeroed_times,
-            config["encode_num_bytes"],
-        )
+        if prepared is None:
+            search = kb.StackSearch(
+                stack.sci,
+                stack.var,
+                stack.psfs,
+                stack.zeroed_times,
+                config["encode_num_bytes"],
+            )
+        else:
+            # Checks the effective stack against the prepared one; builds psi/phi only if needed.
+            search = prepared.acquire(stack, config["encode_num_bytes"])
+        # Every per-search setting is (re)applied here, including the ones this config turns off.
         configure_kb_search_stack(search, config)
 
         # Generate the candidates and remove any duplicates (if needed).
@@ -415,7 +428,8 @@ class SearchRunner:
         keep = self.load_and_filter_results(search, config)
 
         # Delete the search object to force the memory cleanup.
-        # Of the psi/phi images on CPU and GPU.
+        # Of the psi/phi images on CPU and GPU. A prepared search keeps its own reference;
+        # its result storage is released when the next search acquires it or it is closed.
         del search
 
         self._end_phase("do_core_search")
@@ -428,6 +442,7 @@ class SearchRunner:
         trj_generator=None,
         workunit=None,
         extra_meta=None,
+        prepared=None,
     ):
         """This function serves as the highest-level python interface for starting
         a KBMOD search given an ImageStack and SearchConfiguration.
@@ -445,6 +460,9 @@ class SearchRunner:
             An optional WorkUnit with additional meta-data, including the per-image WCS.
         extra_meta : `dict`, optional
             Any additional metadata to save as part of the results file.
+        prepared : `PreparedSearch`, optional
+            A psi/phi preparation to share between searches of the same effective stack
+            (see `kbmod.prepared_search`). Default None builds psi/phi for this search alone.
 
         Returns
         -------
@@ -502,7 +520,7 @@ class SearchRunner:
         # Perform the actual search.
         if trj_generator is None:
             trj_generator = create_trajectory_generator(config, work_unit=None)
-        keep = self.do_core_search(config, stack, trj_generator)
+        keep = self.do_core_search(config, stack, trj_generator, prepared=prepared)
 
         if config["do_clustering"] and len(keep) > 1:
             self._start_phase("clustering")
@@ -634,13 +652,15 @@ class SearchRunner:
 
         return keep
 
-    def run_search_from_work_unit(self, work):
+    def run_search_from_work_unit(self, work, prepared=None):
         """Run a KBMOD search from a WorkUnit object.
 
         Parameters
         ----------
         work : `WorkUnit`
             The input data and configuration.
+        prepared : `PreparedSearch`, optional
+            A psi/phi preparation to share between searches of the same effective stack.
 
         Returns
         -------
@@ -656,6 +676,7 @@ class SearchRunner:
             work.im_stack,
             trj_generator=trj_generator,
             workunit=work,
+            prepared=prepared,
         )
 
 
