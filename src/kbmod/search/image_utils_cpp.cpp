@@ -139,6 +139,7 @@ Image generate_psi(Image& sci, Image& var, Image& psf, bool allow_gpu) {
     float* var_array = var.data();
 
     // Set each of the result pixels.
+    const int64_t t_start = psi_phi_clock_ns();
     for (uint64_t p = 0; p < num_pixels; ++p) {
         float var_pix = var_array[p];
         if (std::isfinite(var_pix) && var_pix != 0.0 && std::isfinite(sci_array[p])) {
@@ -149,7 +150,12 @@ Image generate_psi(Image& sci, Image& var, Image& psf, bool allow_gpu) {
     }
 
     // Convolve with the PSF.
-    return convolve_image(result, psf, allow_gpu);
+    const int64_t t_pointwise = psi_phi_clock_ns();
+    Image convolved = convolve_image(result, psf, allow_gpu);
+    const int64_t t_convolved = psi_phi_clock_ns();
+    psi_phi_build_stats().pointwise_ns += (t_pointwise - t_start);
+    psi_phi_build_stats().convolve_ns += (t_convolved - t_pointwise);
+    return convolved;
 }
 
 Image generate_phi(Image& var, Image& psf, bool allow_gpu) {
@@ -162,6 +168,7 @@ Image generate_phi(Image& var, Image& psf, bool allow_gpu) {
     float* var_array = var.data();
 
     // Set each of the result pixels.
+    const int64_t t_start = psi_phi_clock_ns();
     for (uint64_t p = 0; p < num_pixels; ++p) {
         float var_pix = var_array[p];
         if (std::isfinite(var_pix) && var_pix != 0.0) {
@@ -172,8 +179,13 @@ Image generate_phi(Image& var, Image& psf, bool allow_gpu) {
     }
 
     // Convolve with the PSF squared.
+    const int64_t t_pointwise = psi_phi_clock_ns();
     Image psfsq = square_psf_values(psf);  // Copy
-    return convolve_image(result, psfsq, allow_gpu);
+    Image convolved = convolve_image(result, psfsq, allow_gpu);
+    const int64_t t_convolved = psi_phi_clock_ns();
+    psi_phi_build_stats().pointwise_ns += (t_pointwise - t_start);
+    psi_phi_build_stats().convolve_ns += (t_convolved - t_pointwise);
+    return convolved;
 }
 
 #ifdef Py_PYTHON_H
