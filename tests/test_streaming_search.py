@@ -112,6 +112,37 @@ class TestStreamingSearch(unittest.TestCase):
         both, _ = self._run("both", lazy=True, streaming_psi_phi=True, streaming_results=True)
         self._assert_same_tables(stock, both)
 
+        chunked, _ = self._run("chunked", lazy=False, chunked_near_dup=True)
+        self._assert_same_tables(stock, chunked)
+
+        everything, _ = self._run(
+            "all", lazy=True, streaming_psi_phi=True, streaming_results=True, chunked_near_dup=True
+        )
+        self._assert_same_tables(stock, everything)
+
+    def test_results_view_and_indexing(self):
+        """The result view shares the buffer layout and get_results_at follows the given order."""
+        search = kb.StackSearch(1, 8, 8)
+        img = np.ones((8, 8), dtype=np.float32)
+        search.append_layer(img, img, np.ones((1, 1), dtype=np.float32), False)
+        search.finalize_layers([0.0])
+        trjs = [Trajectory(x=i, y=2 * i, vx=0.5 * i, vy=-1.0 * i, flux=3.0, lh=10.0 - i, obs_count=i) for i in range(6)]
+        search.set_results(trjs)
+        view = search.get_results_view()
+        self.assertEqual(len(view), 6)
+        self.assertFalse(view.flags.writeable)
+        self.assertEqual(view["x"].tolist(), [0, 1, 2, 3, 4, 5])
+        self.assertEqual(view["y"].tolist(), [0, 2, 4, 6, 8, 10])
+        self.assertEqual(view["obs_count"].tolist(), [0, 1, 2, 3, 4, 5])
+        np.testing.assert_array_equal(view["vx"], np.float32(0.5) * np.arange(6, dtype=np.float32))
+        np.testing.assert_array_equal(view["lh"], np.float32(10.0) - np.arange(6, dtype=np.float32))
+        del view
+        picked = search.get_results_at(np.array([4, 0, 4]))
+        self.assertEqual([t.x for t in picked], [4, 0, 4])
+        self.assertEqual([t.vy for t in picked], [-4.0, 0.0, -4.0])
+        with self.assertRaises(IndexError):
+            search.get_results_at(np.array([6]))
+
     def test_streamed_results_in_several_batches(self):
         stock, _ = self._run("stock_b", lazy=False)
         out = self.dir / "batched.parquet"

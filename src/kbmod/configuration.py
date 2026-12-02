@@ -370,6 +370,17 @@ _SUPPORTED_PARAMS = [
         section="other",
     ),
     _ParamInfo(
+        name="chunked_near_dup",
+        default_value=False,
+        description=(
+            "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
+            "results, one block of starting pixels at a time, instead of on a list of every "
+            "result. Gives the same rows in the same order with lower peak host memory."
+        ),
+        section="filtering",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="streaming_psi_phi",
         default_value=False,
         description=(

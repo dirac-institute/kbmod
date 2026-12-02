@@ -11,7 +11,7 @@ import kbmod.search as kb
 
 
 from .filters.clustering_filters import apply_clustering
-from .filters.clustering_grid import apply_trajectory_grid_filter
+from .filters.clustering_grid import apply_trajectory_grid_filter, apply_trajectory_grid_filter_columns
 from .filters.sigma_g_filter import SigmaGClipping, apply_clipped_sigma_g
 from .filters.sns_filters import peak_offset_filter, predictive_line_cluster
 from .filters.stamp_filters import append_all_stamps, append_coadds, filter_stamps_by_cnn
@@ -300,17 +300,44 @@ class SearchRunner:
 
         keep = Results(track_filtered=config["track_filtered"])
 
-        # Retrieve a reference to all the results and compile the results table.
-        result_trjs = search.get_all_results()
-        logger.info(f"Retrieving Results (total={len(result_trjs)})")
-        if len(result_trjs) < 1:
-            logger.info(f"No results found.")
-            return keep
-        logger.info(f"Max Likelihood = {result_trjs[0].lh}")
-        logger.info(f"Min. Likelihood = {result_trjs[-1].lh}")
+        near_dup = config["near_dup_thresh"] is not None and config["near_dup_thresh"] > 0
+        if near_dup and config["chunked_near_dup"]:
+            # Filter near duplicates on a view of the raw result buffer, so that a Python
+            # object is created only for each trajectory that survives.
+            num_results = search.get_number_total_results()
+            logger.info(f"Retrieving Results (total={num_results})")
+            if num_results < 1:
+                logger.info(f"No results found.")
+                return keep
+            columns = search.get_results_view()
+            logger.info(f"Max Likelihood = {columns['lh'][0]}")
+            logger.info(f"Min. Likelihood = {columns['lh'][-1]}")
+
+            self._start_phase("near duplicate removal")
+            bin_width = config["near_dup_thresh"]
+            max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
+            logger.info(f"Prefiltering Near Duplicates in blocks (bin_width={bin_width}, max_dt={max_dt})")
+            keep_indices = apply_trajectory_grid_filter_columns(
+                columns["x"], columns["y"], columns["vx"], columns["vy"], columns["lh"], bin_width, max_dt
+            )
+            del columns
+            result_trjs = search.get_results_at(keep_indices)
+            del keep_indices
+            logger.info(f"After prefiltering {len(result_trjs)} remaining.")
+            self._end_phase("near duplicate removal")
+            near_dup = False  # Done.
+        else:
+            # Retrieve a reference to all the results and compile the results table.
+            result_trjs = search.get_all_results()
+            logger.info(f"Retrieving Results (total={len(result_trjs)})")
+            if len(result_trjs) < 1:
+                logger.info(f"No results found.")
+                return keep
+            logger.info(f"Max Likelihood = {result_trjs[0].lh}")
+            logger.info(f"Min. Likelihood = {result_trjs[-1].lh}")
 
         # Perform near duplicate filtering.
-        if config["near_dup_thresh"] is not None and config["near_dup_thresh"] > 0:
+        if near_dup:
             self._start_phase("near duplicate removal")
             bin_width = config["near_dup_thresh"]
             max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
