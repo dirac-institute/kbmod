@@ -17,6 +17,7 @@ from .filters.sns_filters import peak_offset_filter, predictive_line_cluster
 from .filters.stamp_filters import append_all_stamps, append_coadds, filter_stamps_by_cnn
 from .search import InvalidPixelReason
 from .reprojection_utils import invert_correct_parallax_vectorized
+from .candidate_dump import CandidateDumpWriter
 from .results import Results, write_results_to_files_destructive
 from .trajectory_generator import create_trajectory_generator, generate_all_trajectories
 from .trajectory_utils import predict_pixel_locations
@@ -262,7 +263,7 @@ class SearchRunner:
             else:
                 print(f"    Memory End (mb) = Unfinished")
 
-    def load_and_filter_results(self, search, config, batch_size=100_000):
+    def load_and_filter_results(self, search, config, batch_size=100_000, candidate_writer=None):
         """This function loads results that are output by the grid search.
         It can then generate psi + phi curves and perform sigma-G filtering
         (depending on the parameter settings).
@@ -277,6 +278,9 @@ class SearchRunner:
             The number of results to load at once. This is used to limit the
             memory usage when loading results.
             Default is 100000.
+        candidate_writer : `CandidateDumpWriter`, optional
+            If provided, each batch of candidates and its curves is written to the
+            dump instead of being filtered, and the returned `Results` is empty.
 
         Returns
         -------
@@ -320,6 +324,14 @@ class SearchRunner:
             self._check_timeout()
             batch_end = min(batch_start + batch_size, len(result_trjs))
             batch = result_trjs[batch_start:batch_end]
+            if candidate_writer is not None:
+                # Only the GPU-side work is done here. Sigma-G filtering is left to the
+                # step that reads the dump.
+                candidate_writer.write(
+                    batch, search.get_all_psi_phi_curves(batch), search.get_pixel_invalidity_reason(batch)
+                )
+                batch_start += batch_size
+                continue
             batch_results = Results.from_trajectories(batch, track_filtered=config["track_filtered"])
 
             # Always extract a "valid reason" to mark which points on each trajectory are
@@ -399,7 +411,7 @@ class SearchRunner:
         self._end_phase("GPU-resident psi/phi build")
         return search
 
-    def do_core_search(self, config, stack, trj_generator):
+    def do_core_search(self, config, stack, trj_generator, candidate_writer=None):
         """Performs search on the GPU.
 
         Parameters
@@ -454,7 +466,10 @@ class SearchRunner:
         self._end_phase("grid search")
 
         # Load the results.
-        keep = self.load_and_filter_results(search, config)
+        if candidate_writer is not None:
+            keep = self.load_and_filter_results(search, config, candidate_writer=candidate_writer)
+        else:
+            keep = self.load_and_filter_results(search, config)
 
         # Delete the search object to force the memory cleanup.
         # Of the psi/phi images on CPU and GPU.
@@ -544,7 +559,20 @@ class SearchRunner:
         # Perform the actual search.
         if trj_generator is None:
             trj_generator = create_trajectory_generator(config, work_unit=None)
-        keep = self.do_core_search(config, stack, trj_generator)
+        candidate_writer = None
+        if config["dump_candidates"]:
+            if not config["result_filename"] or not config["generate_psi_phi"]:
+                raise ValueError("dump_candidates requires result_filename and generate_psi_phi.")
+            candidate_writer = CandidateDumpWriter(config["result_filename"], stack.num_times)
+        try:
+            if candidate_writer is not None:
+                keep = self.do_core_search(config, stack, trj_generator, candidate_writer=candidate_writer)
+            else:
+                keep = self.do_core_search(config, stack, trj_generator)
+        except:
+            if candidate_writer is not None:
+                candidate_writer.abort()
+            raise
 
         if config["do_clustering"] and len(keep) > 1:
             self._start_phase("clustering")
@@ -646,15 +674,25 @@ class SearchRunner:
         keep.table.meta["image_selection"] = image_selection
         keep.set_mjd_utc_mid(np.array(stack.times))
 
-        if config["result_filename"] is not None:
-            write_results_to_files_destructive(
-                config["result_filename"],
-                keep,
-                extra_meta=meta_to_save,
-                separate_col_files=config["separate_col_files"],
-                drop_columns=config["drop_columns"],
-                overwrite=True,
+        if candidate_writer is not None:
+            # The candidates are on disk and no result table is written. Record what the
+            # later step needs to finish the search.
+            candidate_writer.close(
+                config=config, meta=meta_to_save, mjd_utc_mid=stack.times, zeroed_times=stack.zeroed_times
             )
+            keep.table.meta["dumped_candidates"] = candidate_writer.num_rows
+            logger.info(f"Dumped {candidate_writer.num_rows} candidates to {candidate_writer.data_path}")
+
+        if config["result_filename"] is not None:
+            if candidate_writer is None:
+                write_results_to_files_destructive(
+                    config["result_filename"],
+                    keep,
+                    extra_meta=meta_to_save,
+                    separate_col_files=config["separate_col_files"],
+                    drop_columns=config["drop_columns"],
+                    overwrite=True,
+                )
 
             if config["save_config"]:
                 # create provenance directory write out the config file
