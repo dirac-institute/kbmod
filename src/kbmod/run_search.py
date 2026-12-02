@@ -11,13 +11,13 @@ import kbmod.search as kb
 
 
 from .filters.clustering_filters import apply_clustering
-from .filters.clustering_grid import apply_trajectory_grid_filter
+from .filters.clustering_grid import apply_trajectory_grid_filter, apply_trajectory_grid_filter_columns
 from .filters.sigma_g_filter import SigmaGClipping, apply_clipped_sigma_g
 from .filters.sns_filters import peak_offset_filter, predictive_line_cluster
 from .filters.stamp_filters import append_all_stamps, append_coadds, filter_stamps_by_cnn
 from .search import InvalidPixelReason
 from .reprojection_utils import invert_correct_parallax_vectorized
-from .results import Results, write_results_to_files_destructive
+from .results import Results, ResultsStreamWriter, write_results_to_files_destructive
 from .trajectory_generator import create_trajectory_generator, generate_all_trajectories
 from .trajectory_utils import predict_pixel_locations
 
@@ -262,7 +262,7 @@ class SearchRunner:
             else:
                 print(f"    Memory End (mb) = Unfinished")
 
-    def load_and_filter_results(self, search, config, batch_size=100_000):
+    def load_and_filter_results(self, search, config, batch_size=100_000, result_writer=None):
         """This function loads results that are output by the grid search.
         It can then generate psi + phi curves and perform sigma-G filtering
         (depending on the parameter settings).
@@ -277,6 +277,9 @@ class SearchRunner:
             The number of results to load at once. This is used to limit the
             memory usage when loading results.
             Default is 100000.
+        result_writer : `ResultsStreamWriter`, optional
+            If provided, each batch is written out as it is produced and the
+            returned `Results` is empty.
 
         Returns
         -------
@@ -295,17 +298,44 @@ class SearchRunner:
 
         keep = Results(track_filtered=config["track_filtered"])
 
-        # Retrieve a reference to all the results and compile the results table.
-        result_trjs = search.get_all_results()
-        logger.info(f"Retrieving Results (total={len(result_trjs)})")
-        if len(result_trjs) < 1:
-            logger.info(f"No results found.")
-            return keep
-        logger.info(f"Max Likelihood = {result_trjs[0].lh}")
-        logger.info(f"Min. Likelihood = {result_trjs[-1].lh}")
+        near_dup = config["near_dup_thresh"] is not None and config["near_dup_thresh"] > 0
+        if near_dup and config["chunked_near_dup"]:
+            # Filter near duplicates on a view of the raw result buffer, so that a Python
+            # object is created only for each trajectory that survives.
+            num_results = search.get_number_total_results()
+            logger.info(f"Retrieving Results (total={num_results})")
+            if num_results < 1:
+                logger.info(f"No results found.")
+                return keep
+            columns = search.get_results_view()
+            logger.info(f"Max Likelihood = {columns['lh'][0]}")
+            logger.info(f"Min. Likelihood = {columns['lh'][-1]}")
+
+            self._start_phase("near duplicate removal")
+            bin_width = config["near_dup_thresh"]
+            max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
+            logger.info(f"Prefiltering Near Duplicates in blocks (bin_width={bin_width}, max_dt={max_dt})")
+            keep_indices = apply_trajectory_grid_filter_columns(
+                columns["x"], columns["y"], columns["vx"], columns["vy"], columns["lh"], bin_width, max_dt
+            )
+            del columns
+            result_trjs = search.get_results_at(keep_indices)
+            del keep_indices
+            logger.info(f"After prefiltering {len(result_trjs)} remaining.")
+            self._end_phase("near duplicate removal")
+            near_dup = False  # Done.
+        else:
+            # Retrieve a reference to all the results and compile the results table.
+            result_trjs = search.get_all_results()
+            logger.info(f"Retrieving Results (total={len(result_trjs)})")
+            if len(result_trjs) < 1:
+                logger.info(f"No results found.")
+                return keep
+            logger.info(f"Max Likelihood = {result_trjs[0].lh}")
+            logger.info(f"Min. Likelihood = {result_trjs[-1].lh}")
 
         # Perform near duplicate filtering.
-        if config["near_dup_thresh"] is not None and config["near_dup_thresh"] > 0:
+        if near_dup:
             self._start_phase("near duplicate removal")
             bin_width = config["near_dup_thresh"]
             max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
@@ -351,7 +381,11 @@ class SearchRunner:
 
             # Append the unfiltered results to the final table.
             logger.debug(f"Added {len(batch_results)} results from batch [{batch_start}, {batch_end}).")
-            keep.extend(batch_results)
+            if result_writer is not None:
+                result_writer.write(batch_results)
+                del batch_results
+            else:
+                keep.extend(batch_results)
             batch_start += batch_size
 
         # Save the timing information.
@@ -360,7 +394,50 @@ class SearchRunner:
         # Return the extracted and unfiltered results.
         return keep
 
-    def do_core_search(self, config, stack, trj_generator):
+    def _build_gpu_resident_search(self, config, stack):
+        """Build a `kb.StackSearch` whose psi/phi array lives only on the GPU.
+
+        Each image's psi and phi are generated and uploaded in turn, so the host holds
+        neither the psi/phi array nor the temporary psi/phi images for the stack. Each
+        science and variance image is freed as soon as it has been consumed.
+
+        Parameters
+        ----------
+        config : `SearchConfiguration`
+            The configuration parameters
+        stack : `ImageStackPy`
+            The stack of image data. Its science and variance images are released
+            in place (set to None); times, PSFs and dimensions are kept. The stack,
+            and a WorkUnit that holds it, therefore cannot be searched again:
+            ``run_search`` raises a ValueError if it is given a released stack.
+            Callers that run several searches on one loaded WorkUnit should leave
+            ``gpu_resident_psi_phi`` off or reload between searches.
+
+        Returns
+        -------
+        search : `kb.StackSearch`
+            The search object, ready to configure and run.
+        """
+        problems = config.gpu_resident_conflicts()
+        if problems:
+            raise ValueError(" ".join(problems))
+        if not kb.kb_has_gpu():
+            raise ValueError("gpu_resident_psi_phi requires a GPU.")
+        self._start_phase("GPU-resident psi/phi build")
+
+        search = kb.StackSearch(stack.num_times, stack.height, stack.width)
+        for idx in range(stack.num_times):
+            self._check_timeout()
+            search.append_layer(stack.sci[idx], stack.var[idx], stack.psfs[idx])
+            # Drop the stack's references so the pixel data can be freed now.
+            stack.sci[idx] = None
+            stack.var[idx] = None
+        search.finalize_layers(stack.zeroed_times)
+        logger.info(f"Built psi/phi for {stack.num_times} images on the GPU and released the images.")
+        self._end_phase("GPU-resident psi/phi build")
+        return search
+
+    def do_core_search(self, config, stack, trj_generator, result_writer=None):
         """Performs search on the GPU.
 
         Parameters
@@ -384,13 +461,16 @@ class SearchRunner:
             raise ValueError("Insufficient GPU memory to conduct the search.")
 
         # Create the search object which will hold intermediate data and results.
-        search = kb.StackSearch(
-            stack.sci,
-            stack.var,
-            stack.psfs,
-            stack.zeroed_times,
-            config["encode_num_bytes"],
-        )
+        if config["gpu_resident_psi_phi"]:
+            search = self._build_gpu_resident_search(config, stack)
+        else:
+            search = kb.StackSearch(
+                stack.sci,
+                stack.var,
+                stack.psfs,
+                stack.zeroed_times,
+                config["encode_num_bytes"],
+            )
         configure_kb_search_stack(search, config)
 
         # Generate the candidates and remove any duplicates (if needed).
@@ -412,7 +492,10 @@ class SearchRunner:
         self._end_phase("grid search")
 
         # Load the results.
-        keep = self.load_and_filter_results(search, config)
+        if result_writer is not None:
+            keep = self.load_and_filter_results(search, config, result_writer=result_writer)
+        else:
+            keep = self.load_and_filter_results(search, config)
 
         # Delete the search object to force the memory cleanup.
         # Of the psi/phi images on CPU and GPU.
@@ -449,7 +532,11 @@ class SearchRunner:
         Returns
         -------
         keep : `Results`
-            The results.
+            The results. With ``streaming_results`` the rows are written to
+            ``result_filename`` as they are produced and are not held in memory:
+            the returned table is then empty (``len(keep) == 0``) even for a
+            successful search, and ``keep.table.meta["streamed_rows"]`` gives the
+            number of rows on disk.
         """
         self.apply_config(config)
         if self.debug:
@@ -460,6 +547,13 @@ class SearchRunner:
             logger.debug(kb.stat_gpu_memory_mb())
             logger.debug("Config:")
             logger.debug(str(config))
+
+        # A gpu_resident_psi_phi search frees the images of the stack it is given.
+        if any(img is None for img in stack.sci) or any(img is None for img in stack.var):
+            raise ValueError(
+                "The image stack has no pixel data: an earlier gpu_resident_psi_phi search released it. "
+                "Reload the WorkUnit or image stack to search it again."
+            )
 
         # Filter invalid images if needed. We do this at the WorkUnit level if one is provided
         # so that the metadata is correctly handled. Otherwise we just filter the image stack.
@@ -502,7 +596,34 @@ class SearchRunner:
         # Perform the actual search.
         if trj_generator is None:
             trj_generator = create_trajectory_generator(config, work_unit=None)
-        keep = self.do_core_search(config, stack, trj_generator)
+        result_writer = None
+        if config["streaming_results"]:
+            problems = config.streaming_results_conflicts()
+            if problems:
+                raise ValueError(" ".join(problems))
+            # The table meta data depends only on the inputs, so it can be fixed before the search.
+            result_writer = ResultsStreamWriter(
+                config["result_filename"],
+                extra_meta=self._result_meta(extra_meta, workunit, stack, image_selection),
+                wcs=None if workunit is None else workunit.wcs,
+                mjd_utc_mid=np.asarray(stack.times),
+                table_meta={"image_selection": image_selection},
+                drop_columns=config["drop_columns"],
+                separate_col_files=config["separate_col_files"],
+            )
+        try:
+            if result_writer is not None:
+                keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
+                # The rows are on disk. Finish the file here (writing an empty table if nothing
+                # was kept), so that any failure up to this point drops the partial file.
+                result_writer.close(empty_results=keep)
+            else:
+                # Subclasses may override do_core_search with its original signature.
+                keep = self.do_core_search(config, stack, trj_generator)
+        except:
+            if result_writer is not None:
+                result_writer.abort()
+            raise
 
         if config["do_clustering"] and len(keep) > 1:
             self._start_phase("clustering")
@@ -589,30 +710,24 @@ class SearchRunner:
         # Create and save any additional meta data that should be saved with the results,
         # including special fields to retrieve from the WorkUnit (if provided).
         self._start_phase("write results")
-        if extra_meta is not None:
-            meta_to_save = extra_meta.copy()
-        else:
-            meta_to_save = {}
-        if workunit is not None:
-            wu_meta = workunit.get_constituent_meta(["visit", "filter", "data_loc", "dataId", "color_scale"])
-            meta_to_save.update(wu_meta)
-        meta_to_save["num_img"] = num_img
-        meta_to_save["dims"] = stack.width, stack.height
-        # Record even when no output file is requested, including empty results.
-        # Override caller metadata so it cannot replace the measured selection.
-        meta_to_save["image_selection"] = image_selection
+        meta_to_save = self._result_meta(extra_meta, workunit, stack, image_selection)
         keep.table.meta["image_selection"] = image_selection
         keep.set_mjd_utc_mid(np.array(stack.times))
 
+        if result_writer is not None:
+            # The file was finished after the search; report its row count on the empty table.
+            keep.table.meta["streamed_rows"] = result_writer.num_rows
+
         if config["result_filename"] is not None:
-            write_results_to_files_destructive(
-                config["result_filename"],
-                keep,
-                extra_meta=meta_to_save,
-                separate_col_files=config["separate_col_files"],
-                drop_columns=config["drop_columns"],
-                overwrite=True,
-            )
+            if result_writer is None:
+                write_results_to_files_destructive(
+                    config["result_filename"],
+                    keep,
+                    extra_meta=meta_to_save,
+                    separate_col_files=config["separate_col_files"],
+                    drop_columns=config["drop_columns"],
+                    overwrite=True,
+                )
 
             if config["save_config"]:
                 # create provenance directory write out the config file
@@ -633,6 +748,20 @@ class SearchRunner:
             self.display_phase_stats()
 
         return keep
+
+    @staticmethod
+    def _result_meta(extra_meta, workunit, stack, image_selection):
+        """Build the meta data saved with a results table."""
+        meta_to_save = extra_meta.copy() if extra_meta is not None else {}
+        if workunit is not None:
+            wu_meta = workunit.get_constituent_meta(["visit", "filter", "data_loc", "dataId", "color_scale"])
+            meta_to_save.update(wu_meta)
+        meta_to_save["num_img"] = stack.num_times
+        meta_to_save["dims"] = stack.width, stack.height
+        # Record even when no output file is requested, including empty results.
+        # Override caller metadata so it cannot replace the measured selection.
+        meta_to_save["image_selection"] = image_selection
+        return meta_to_save
 
     def run_search_from_work_unit(self, work):
         """Run a KBMOD search from a WorkUnit object.
