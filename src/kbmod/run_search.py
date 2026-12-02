@@ -373,7 +373,11 @@ class SearchRunner:
             The configuration parameters
         stack : `ImageStackPy`
             The stack of image data. Its science and variance images are released
-            in place (set to None); times, PSFs and dimensions are kept.
+            in place (set to None); times, PSFs and dimensions are kept. The stack,
+            and a WorkUnit that holds it, therefore cannot be searched again:
+            ``run_search`` raises a ValueError if it is given a released stack.
+            Callers that run several searches on one loaded WorkUnit should leave
+            ``gpu_resident_psi_phi`` off or reload between searches.
 
         Returns
         -------
@@ -502,6 +506,13 @@ class SearchRunner:
             logger.debug(kb.stat_gpu_memory_mb())
             logger.debug("Config:")
             logger.debug(str(config))
+
+        # A gpu_resident_psi_phi search frees the images of the stack it is given.
+        if any(img is None for img in stack.sci) or any(img is None for img in stack.var):
+            raise ValueError(
+                "The image stack has no pixel data: an earlier gpu_resident_psi_phi search released it. "
+                "Reload the WorkUnit or image stack to search it again."
+            )
 
         # Filter invalid images if needed. We do this at the WorkUnit level if one is provided
         # so that the metadata is correctly handled. Otherwise we just filter the image stack.
