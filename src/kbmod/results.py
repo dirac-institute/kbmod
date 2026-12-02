@@ -6,7 +6,9 @@ import copy
 import csv
 import logging
 import numpy as np
+import os
 import re
+import tempfile
 import uuid
 
 from astropy.io import fits
@@ -1279,6 +1281,124 @@ class Results:
 
         trj_list = Results.load_trajectory_file(filename)
         return cls.from_trajectories(trj_list, track_filtered)
+
+
+class ResultsStreamWriter:
+    """Write a results table to one parquet file a batch at a time.
+
+    Each batch goes through ``write_results_to_files_destructive`` (so columns,
+    types and table meta data match a single-shot write) into a temporary file,
+    and is then appended to the output as its own row group. The output appears
+    under its final name only when ``close`` succeeds.
+
+    Parameters
+    ----------
+    filename : `str` or `Path`
+        The parquet file to create.
+    extra_meta : `dict`, optional
+        Meta data to save with the table, as for ``write_results_to_files_destructive``.
+    wcs : `astropy.wcs.WCS`, optional
+        The global WCS to attach to each batch's table.
+    mjd_utc_mid : `numpy.ndarray`, optional
+        The midpoint times of the images in UTC MJD.
+    table_meta : `dict`, optional
+        Entries to set directly in each batch's table meta data.
+    drop_columns : `list` of `str`, optional
+        Columns to leave out of the output.
+    overwrite : `bool`
+        Overwrite an existing file. [default: True]
+    """
+
+    def __init__(
+        self,
+        filename,
+        extra_meta=None,
+        wcs=None,
+        mjd_utc_mid=None,
+        table_meta=None,
+        drop_columns=None,
+        overwrite=True,
+    ):
+        self.filepath = Path(filename)
+        if self.filepath.suffix not in (".parquet", ".parq"):
+            raise ValueError(f"Streaming results require a parquet file. Got '{self.filepath.suffix}'.")
+        if self.filepath.exists() and not overwrite:
+            raise ValueError(f"File {self.filepath} already exists. Not overwriting.")
+        self.extra_meta = {} if extra_meta is None else extra_meta
+        self.wcs = wcs
+        self.mjd_utc_mid = mjd_utc_mid
+        self.table_meta = {} if table_meta is None else table_meta
+        self.drop_columns = [] if drop_columns is None else list(drop_columns)
+        self.num_rows = 0
+        self.num_batches = 0
+        self._partial = self.filepath.with_name(self.filepath.name + f".partial.{os.getpid()}")
+        self._writer = None
+        self._schema = None
+        self._closed = False
+
+    def _write_single(self, results, path):
+        """Write one Results object with the standard writer and meta data."""
+        if self.wcs is not None:
+            results.table.wcs = self.wcs
+        for key, val in self.table_meta.items():
+            results.table.meta[key] = val
+        if self.mjd_utc_mid is not None:
+            results.set_mjd_utc_mid(np.array(self.mjd_utc_mid))
+        write_results_to_files_destructive(
+            path,
+            results,
+            extra_meta=copy.deepcopy(self.extra_meta),
+            separate_col_files=None,
+            drop_columns=list(self.drop_columns),
+            overwrite=True,
+        )
+
+    def write(self, results):
+        """Append one batch of results. The batch is modified in place and should be discarded."""
+        import pyarrow.parquet as pq
+
+        if self._closed:
+            raise ValueError("ResultsStreamWriter is closed.")
+        if len(results) == 0:
+            return
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            batch_path = Path(tmp_dir) / "batch.parquet"
+            self._write_single(results, batch_path)
+            arrow_table = pq.read_table(batch_path)
+        if self._writer is None:
+            self._schema = arrow_table.schema
+            self._writer = pq.ParquetWriter(self._partial, self._schema, version="2.4")
+        else:
+            arrow_table = arrow_table.replace_schema_metadata(self._schema.metadata)
+            if not arrow_table.schema.equals(self._schema):
+                raise ValueError("Result batch columns or types changed while streaming results.")
+        self._writer.write_table(arrow_table)
+        self.num_rows += arrow_table.num_rows
+        self.num_batches += 1
+
+    def close(self, empty_results=None):
+        """Finish the file. If no rows were written, ``empty_results`` is written
+        through the standard path so that an empty table is still produced."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._writer is not None:
+            self._writer.close()
+            os.replace(self._partial, self.filepath)
+        else:
+            if empty_results is None:
+                empty_results = Results()
+            self._write_single(empty_results, self.filepath)
+        logger.info(f"Streamed {self.num_rows} results in {self.num_batches} batches to {self.filepath}")
+
+    def abort(self):
+        """Drop a partially written file after a failure."""
+        self._closed = True
+        if self._writer is not None:
+            try:
+                self._writer.close()
+            finally:
+                self._partial.unlink(missing_ok=True)
 
 
 def write_results_to_files_destructive(
