@@ -60,9 +60,23 @@ def _finish_from_dump(result_filename):
     keep = Results()
     for batch in iter_candidate_dump(result_filename):
         trjs = [
-            Trajectory(x=int(x), y=int(y), vx=float(vx), vy=float(vy), flux=float(flux), lh=float(lh), obs_count=int(n))
+            Trajectory(
+                x=int(x),
+                y=int(y),
+                vx=float(vx),
+                vy=float(vy),
+                flux=float(flux),
+                lh=float(lh),
+                obs_count=int(n),
+            )
             for x, y, vx, vy, lh, flux, n in zip(
-                batch["x"], batch["y"], batch["vx"], batch["vy"], batch["likelihood"], batch["flux"], batch["obs_count"]
+                batch["x"],
+                batch["y"],
+                batch["vx"],
+                batch["vy"],
+                batch["likelihood"],
+                batch["flux"],
+                batch["obs_count"],
             )
         ]
         part = Results.from_trajectories(trjs)
@@ -130,7 +144,18 @@ class TestCandidateDump(unittest.TestCase):
         self.assertEqual(info["mjd_utc_mid"], np.asarray(stock.mjd_mid).tolist())
 
         self.assertEqual(len(rebuilt), len(stock))
-        for col in ("x", "y", "vx", "vy", "likelihood", "flux", "obs_count", "obs_valid", "psi_curve", "phi_curve"):
+        for col in (
+            "x",
+            "y",
+            "vx",
+            "vy",
+            "likelihood",
+            "flux",
+            "obs_count",
+            "obs_valid",
+            "psi_curve",
+            "phi_curve",
+        ):
             a, b = np.ascontiguousarray(stock[col]), np.ascontiguousarray(rebuilt[col])
             self.assertEqual(a.dtype, b.dtype, col)
             self.assertEqual(a.tobytes(), b.tobytes(), f"column {col} differs")
@@ -169,7 +194,9 @@ class TestCandidateDump(unittest.TestCase):
     def test_settings(self):
         self.assertTrue(_make_config(self.dir / "a.parquet", dump_candidates=True).validate())
         self.assertFalse(_make_config(None, dump_candidates=True).validate())
-        self.assertFalse(_make_config(self.dir / "a.parquet", dump_candidates=True, generate_psi_phi=False).validate())
+        self.assertFalse(
+            _make_config(self.dir / "a.parquet", dump_candidates=True, generate_psi_phi=False).validate()
+        )
 
 
 if __name__ == "__main__":

@@ -66,7 +66,10 @@ def kbmod_provenance():
         if commit.returncode == 0:
             info["git_commit"] = commit.stdout.strip()
             status = subprocess.run(
-                git + ["status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True, timeout=30
+                git + ["status", "--porcelain", "--untracked-files=no"],
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
             if status.returncode == 0:
                 info["git_dirty"] = bool(status.stdout.strip())
