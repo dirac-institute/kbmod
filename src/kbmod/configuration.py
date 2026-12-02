@@ -227,6 +227,20 @@ _SUPPORTED_PARAMS = [
         validate_func=lambda x: isinstance(x, bool),
     ),
     _ParamInfo(
+        name="gpu_resident_psi_phi",
+        default_value=False,
+        description=(
+            "If True, build the psi/phi array directly on the GPU, one image at a time, and "
+            "extract psi/phi curves on the GPU. The host never holds the psi/phi array, and "
+            "each science and variance image is freed as soon as its psi/phi are uploaded, "
+            "which lowers peak host memory. The input image stack is emptied in place, so "
+            "features that need pixels after the search (coadds, stamps) are not available. "
+            "Requires a GPU search."
+        ),
+        section="core",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="lh_level",
         default_value=10.0,
         description="The log-likelihood level above which results are kept.",
@@ -517,7 +531,44 @@ class SearchConfiguration:
                 logger.warning(f"Invalid value for parameter {key}: {value}")
                 return False
 
+        # Check the combinations the GPU-resident mode cannot support.
+        for problem in self.gpu_resident_conflicts():
+            logger.warning(problem)
+            return False
+
         return True
+
+    def gpu_resident_conflicts(self):
+        """List the settings that conflict with ``gpu_resident_psi_phi``.
+
+        The mode needs a GPU search with float psi/phi, and it frees the input
+        images as it goes, so anything that needs pixels after the search is
+        rejected instead of failing later.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if not p.get("gpu_resident_psi_phi", False):
+            return problems
+        if p.get("cpu_only", False):
+            problems.append("gpu_resident_psi_phi requires a GPU search (cpu_only=False).")
+        if p.get("encode_num_bytes", -1) not in (-1, 4):
+            problems.append("gpu_resident_psi_phi requires float psi/phi (encode_num_bytes of -1 or 4).")
+        needs_pixels = {
+            "coadds": bool(p.get("coadds")),
+            "stamp_type": p.get("stamp_type") is not None,
+            "save_all_stamps": bool(p.get("save_all_stamps")),
+            "cnn_filter": bool(p.get("cnn_filter")),
+            "peak_offset_max": p.get("peak_offset_max") is not None,
+        }
+        for name, active in needs_pixels.items():
+            if active:
+                problems.append(f"gpu_resident_psi_phi frees the images, so it does not support {name}={p.get(name)!r}.")
+        return problems
 
     @classmethod
     def from_dict(cls, d):
