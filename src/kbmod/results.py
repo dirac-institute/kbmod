@@ -1421,7 +1421,9 @@ class ResultsStreamWriter:
             elif empty_results is None:
                 empty_results = Results()
             # Write beside the output and rename, so a partial file never has the final name.
-            partial = self.filepath.with_name(f"{self.filepath.stem}.partial.{os.getpid()}{self.filepath.suffix}")
+            partial = self.filepath.with_name(
+                f"{self.filepath.stem}.partial.{os.getpid()}{self.filepath.suffix}"
+            )
             try:
                 self._write_single(empty_results, partial)
                 os.replace(partial, self.filepath)

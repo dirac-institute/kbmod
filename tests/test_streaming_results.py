@@ -153,7 +153,10 @@ class TestStreamingResults(unittest.TestCase):
         """The result view shares the buffer layout and get_results_at follows the given order."""
         img = np.ones((8, 8), dtype=np.float32)
         search = kb.StackSearch([img], [img], [np.ones((1, 1), dtype=np.float32)], [0.0], -1, False)
-        trjs = [Trajectory(x=i, y=2 * i, vx=0.5 * i, vy=-1.0 * i, flux=3.0, lh=10.0 - i, obs_count=i) for i in range(6)]
+        trjs = [
+            Trajectory(x=i, y=2 * i, vx=0.5 * i, vy=-1.0 * i, flux=3.0, lh=10.0 - i, obs_count=i)
+            for i in range(6)
+        ]
         search.set_results(trjs)
         view = search.get_results_view()
         self.assertEqual(len(view), 6)
@@ -241,7 +244,11 @@ class TestStreamingResults(unittest.TestCase):
         search.set_results(trjs)
         view = search.get_results_view()
         xs = view["x"]
-        for change in (lambda: search.set_results(trjs * 50), search.clear_results, lambda: search.search_all(trjs, False)):
+        for change in (
+            lambda: search.set_results(trjs * 50),
+            search.clear_results,
+            lambda: search.search_all(trjs, False),
+        ):
             with self.assertRaises(RuntimeError):
                 change()
         self.assertEqual(xs.tolist(), [0, 1, 2, 3])
@@ -275,13 +282,21 @@ class TestStreamingResults(unittest.TestCase):
 
     def test_separate_col_files_are_refused(self):
         out = self.dir / "sep.parquet"
-        self.assertTrue(_make_config(out, streaming_results=True, separate_col_files=["all_stamps"]).validate())
+        self.assertTrue(
+            _make_config(out, streaming_results=True, separate_col_files=["all_stamps"]).validate()
+        )
         for patterns in (["psi_curve"], ["all_stamps", ".*_curve"], ["obs_valid"], ["("]):
-            self.assertFalse(_make_config(out, streaming_results=True, separate_col_files=patterns).validate(), patterns)
-            self.assertTrue(_make_config(out, separate_col_files=patterns[:1] if patterns != ["("] else []).validate())
+            self.assertFalse(
+                _make_config(out, streaming_results=True, separate_col_files=patterns).validate(), patterns
+            )
+            self.assertTrue(
+                _make_config(out, separate_col_files=patterns[:1] if patterns != ["("] else []).validate()
+            )
         # The writer also refuses, in case a column appears that the configuration check does not know.
         writer = ResultsStreamWriter(out, separate_col_files=["extra"])
-        batch = Results.from_trajectories([Trajectory(x=1, y=2, vx=0.0, vy=0.0, flux=1.0, lh=5.0, obs_count=3)])
+        batch = Results.from_trajectories(
+            [Trajectory(x=1, y=2, vx=0.0, vy=0.0, flux=1.0, lh=5.0, obs_count=3)]
+        )
         batch.table["extra"] = [1.0]
         with self.assertRaises(ValueError):
             writer.write(batch)

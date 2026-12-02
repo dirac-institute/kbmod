@@ -203,7 +203,9 @@ def apply_trajectory_grid_filter(trajectories, bin_width, max_dt):
     return grid_filter.get_trajectories(), grid_filter.get_indices()
 
 
-def apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt, block_bins=16, slice_rows=8_000_000):
+def apply_trajectory_grid_filter_columns(
+    x, y, vx, vy, lh, bin_width, max_dt, block_bins=16, slice_rows=8_000_000
+):
     """Remove near duplicates from columns of trajectory data, one block of starting
     pixels at a time.
 

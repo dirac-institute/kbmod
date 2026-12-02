@@ -132,7 +132,12 @@ class test_trajectory_grid_filter_columns(unittest.TestCase):
         """The block-wise column filter keeps the same rows in the same order."""
         rng = np.random.default_rng(101)
         num = 6000
-        for bin_width, max_dt, sort_desc in [(10, 3.0, True), (3, 0.4, True), (7, 12.5, False), (1, 0.0, True)]:
+        for bin_width, max_dt, sort_desc in [
+            (10, 3.0, True),
+            (3, 0.4, True),
+            (7, 12.5, False),
+            (1, 0.0, True),
+        ]:
             # Negative and positive pixels exercise truncation toward zero across bin 0.
             x = rng.integers(-25, 140, num).astype(np.int32)
             y = rng.integers(-25, 90, num).astype(np.int32)
@@ -159,7 +164,15 @@ class test_trajectory_grid_filter_columns(unittest.TestCase):
         """Strided field views of a structured array (the result buffer layout) work."""
         rng = np.random.default_rng(7)
         dtype = np.dtype(
-            [("vx", "f4"), ("vy", "f4"), ("lh", "f4"), ("flux", "f4"), ("x", "i4"), ("y", "i4"), ("obs_count", "i4")]
+            [
+                ("vx", "f4"),
+                ("vy", "f4"),
+                ("lh", "f4"),
+                ("flux", "f4"),
+                ("x", "i4"),
+                ("y", "i4"),
+                ("obs_count", "i4"),
+            ]
         )
         rec = np.zeros(2000, dtype=dtype)
         rec["x"] = rng.integers(0, 100, 2000)
