@@ -23,6 +23,11 @@ public:
     StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_imgs, std::vector<Image>& psf_kernels,
                 std::vector<double>& zeroed_times, int num_bytes = -1, bool allow_gpu = true);
 
+    // Build the search from a prepared float32 psi/phi cache file instead of
+    // science/variance images (see fill_psi_phi_array_from_float_file).
+    StackSearch(const std::string& psi_phi_path, uint64_t num_times, uint64_t img_height, uint64_t img_width,
+                std::vector<double>& zeroed_times);
+
     // Getters
     uint64_t compute_max_results();
     unsigned int num_images() const { return num_imgs; }

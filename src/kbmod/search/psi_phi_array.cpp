@@ -430,6 +430,53 @@ void fill_psi_phi_array_from_image_arrays(PsiPhiArray& result_data, int num_byte
     fill_psi_phi_array(result_data, num_bytes, psi_images, phi_images, zeroed_times);
 }
 
+void fill_psi_phi_array_from_float_file(PsiPhiArray& result_data, const std::string& path,
+                                        uint64_t num_times, uint64_t height, uint64_t width,
+                                        const std::vector<double>& zeroed_times) {
+    if (result_data.get_cpu_array_ptr() != nullptr) {
+        throw std::runtime_error("CPU PsiPhi already allocated.");
+    }
+    assert_sizes_equal(zeroed_times.size(), num_times, "psi/phi cache and zeroed times");
+    result_data.set_meta_data(4, num_times, height, width);
+    const uint64_t total_bytes = result_data.get_total_array_size();
+    const uint64_t bytes_per_time = total_bytes / num_times;
+
+    FILE* fp = fopen(path.c_str(), "rb");
+    if (fp == nullptr) throw std::runtime_error("Unable to open psi/phi cache: " + path);
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        throw std::runtime_error("Unable to seek in psi/phi cache: " + path);
+    }
+    const uint64_t file_bytes = static_cast<uint64_t>(ftello(fp));
+    rewind(fp);
+    if (file_bytes != total_bytes) {
+        fclose(fp);
+        throw std::runtime_error("psi/phi cache size mismatch for " + path + ". Expected " +
+                                 std::to_string(total_bytes) + " bytes. Found " + std::to_string(file_bytes));
+    }
+
+    logging::getLogger("kbmod.search.psi_phi_array")
+            ->info("Loading float PsiPhi array from cache (" + std::to_string(total_bytes) + " bytes): " + path);
+    char* data = (char*)malloc(total_bytes);
+    if (data == nullptr) {
+        fclose(fp);
+        throw std::runtime_error("Unable to allocate space for CPU PsiPhi array.");
+    }
+    // Read one time step per call so no intermediate buffer is needed.
+    for (uint64_t t = 0; t < num_times; ++t) {
+        const size_t got = fread(data + t * bytes_per_time, 1, bytes_per_time, fp);
+        if (got != bytes_per_time) {
+            free(data);
+            fclose(fp);
+            throw std::runtime_error("Short read in psi/phi cache at time step " + std::to_string(t) + ": " + path);
+        }
+    }
+    fclose(fp);
+
+    result_data.set_cpu_array_ptr((void*)data);
+    result_data.set_time_array(zeroed_times);
+}
+
 // -------------------------------------------
 // --- Python definitions --------------------
 // -------------------------------------------
@@ -486,6 +533,9 @@ static void psi_phi_array_binding(py::module& m) {
           py::arg("result_data"), py::arg("num_bytes"), py::arg("sci_imgs"), py::arg("var_imgs"),
           py::arg("psf_kernels"), py::arg("zeroed_times"), py::arg("allow_gpu") = true,
           pydocs::DOC_PsiPhiArray_fill_psi_phi_array_from_image_arrays);
+    m.def("fill_psi_phi_array_from_float_file", &search::fill_psi_phi_array_from_float_file,
+          py::arg("result_data"), py::arg("path"), py::arg("num_times"), py::arg("height"), py::arg("width"),
+          py::arg("zeroed_times"));
 }
 #endif
 

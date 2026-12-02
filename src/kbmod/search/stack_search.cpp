@@ -102,6 +102,28 @@ StackSearch::StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_i
     timer.stop();
 }
 
+StackSearch::StackSearch(const std::string& psi_phi_path, uint64_t num_times, uint64_t img_height,
+                         uint64_t img_width, std::vector<double>& zeroed_times)
+        : results(0), zeroed_times(zeroed_times) {
+    rs_logger = logging::getLogger("kbmod.search.run_search");
+    if (num_times == 0) throw std::runtime_error("No images to process.");
+    if (zeroed_times.size() != num_times) {
+        throw std::runtime_error("The number of cached images and zeroed times do not match. Images: " +
+                                 std::to_string(num_times) + ", Zeroed Times: " +
+                                 std::to_string(zeroed_times.size()));
+    }
+    num_imgs = num_times;
+    width = img_width;
+    height = img_height;
+    set_default_parameters(-1);
+
+    DebugTimer timer = DebugTimer("loading Psi and Phi cache", rs_logger);
+    fill_psi_phi_array_from_float_file(psi_phi_array, psi_phi_path, num_times, img_height, img_width,
+                                       zeroed_times);
+    psi_phi_preloaded = false;
+    timer.stop();
+}
+
 StackSearch::~StackSearch() {
     // Clear the memory allocated for psi and phi.
     if (psi_phi_array.on_gpu()) {
@@ -396,6 +418,8 @@ static void stack_search_bindings(py::module& m) {
             .def(py::init<iv&, iv&, iv&, dv&, int, bool>(), py::arg("sci_imgs"), py::arg("var_imgs"),
                  py::arg("psf_kernels"), py::arg("zeroed_times"), py::arg("num_bytes") = -1,
                  py::arg("allow_gpu") = true)
+            .def(py::init<const std::string&, uint64_t, uint64_t, uint64_t, dv&>(), py::arg("psi_phi_path"),
+                 py::arg("num_times"), py::arg("height"), py::arg("width"), py::arg("zeroed_times"))
             .def_property_readonly("num_images", &ks::num_images)
             .def_property_readonly("height", &ks::get_image_height)
             .def_property_readonly("width", &ks::get_image_width)
