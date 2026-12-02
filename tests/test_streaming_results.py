@@ -17,6 +17,7 @@ from kbmod.fake_data.fake_data_creator import FakeDataSet, create_fake_times
 from kbmod.results import Results, ResultsStreamWriter
 from kbmod.run_search import SearchRunner
 from kbmod.search import Trajectory
+from kbmod.wcs_utils import make_fake_wcs
 from kbmod.work_unit import WorkUnit
 
 
@@ -196,6 +197,29 @@ class TestStreamingResults(unittest.TestCase):
         self.assertEqual(len(streamed), 0)
         self.assertEqual(returned.table.meta["streamed_rows"], 0)
         self.assertEqual(stock.table.meta["image_selection"], streamed.table.meta["image_selection"])
+
+    def test_wcs_round_trips(self):
+        """The WorkUnit's WCS must come back from the result file, streamed or not, rows or none."""
+        wcs = make_fake_wcs(20.0, -5.0, 60, 72, deg_per_pixel=0.001)
+        expected = dict(wcs.to_header(relax=True))
+        cases = (
+            ("wcs_stock", {}),
+            ("wcs_stream", {"streaming_results": True, "chunked_near_dup": True}),
+            ("wcs_stock_empty", {"lh_level": 1.0e9}),
+            ("wcs_stream_empty", {"streaming_results": True, "lh_level": 1.0e9}),
+        )
+        for name, flags in cases:
+            out = self.dir / f"{name}.parquet"
+            work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
+            work.wcs = wcs
+            work.config = _make_config(out, **flags)
+            returned = SearchRunner().run_search_from_work_unit(work)
+            self.assertIsNotNone(returned.wcs, name)
+            read = Results.read_table(out)
+            self.assertEqual(len(read) == 0, "empty" in name, name)
+            self.assertIsNotNone(read.wcs, name)
+            self.assertEqual(dict(read.wcs.to_header(relax=True)), expected, name)
+            self.assertEqual(tuple(read.wcs.pixel_shape), tuple(wcs.pixel_shape), name)
 
     def test_file_records_the_same_column_classes(self):
         """The file must describe its columns as the in-memory path does (masked per-observation

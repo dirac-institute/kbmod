@@ -1362,7 +1362,7 @@ class ResultsStreamWriter:
     def _write_single(self, results, path):
         """Write one Results object with the standard writer and meta data."""
         if self.wcs is not None:
-            results.table.wcs = self.wcs
+            results.wcs = self.wcs
         for key, val in self.table_meta.items():
             results.table.meta[key] = val
         if self.mjd_utc_mid is not None:
