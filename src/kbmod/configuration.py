@@ -586,7 +586,9 @@ class SearchConfiguration:
         }
         for name, active in needs_pixels.items():
             if active:
-                problems.append(f"gpu_resident_psi_phi frees the images, so it does not support {name}={p.get(name)!r}.")
+                problems.append(
+                    f"gpu_resident_psi_phi frees the images, so it does not support {name}={p.get(name)!r}."
+                )
         return problems
 
     @classmethod

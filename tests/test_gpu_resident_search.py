@@ -198,7 +198,9 @@ class TestGpuResidentSearch(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             search.search_all([Trajectory()], True)  # not finalized
         with self.assertRaises(RuntimeError):
-            search.append_layer(np.ones((5, 5), dtype=np.float32), np.ones((5, 5), dtype=np.float32), stack.psfs[0])
+            search.append_layer(
+                np.ones((5, 5), dtype=np.float32), np.ones((5, 5), dtype=np.float32), stack.psfs[0]
+            )
         search.append_layer(stack.sci[0], stack.var[0], stack.psfs[0])
         with self.assertRaises(RuntimeError):
             search.finalize_layers([0.0])  # too few layers appended
