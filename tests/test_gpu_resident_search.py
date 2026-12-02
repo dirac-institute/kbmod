@@ -12,6 +12,7 @@ import numpy as np
 
 import kbmod.search as kb
 from kbmod.configuration import SearchConfiguration
+from kbmod.core.image_stack_py import ImageStackPy
 from kbmod.fake_data.fake_data_creator import FakeDataSet, create_fake_times
 from kbmod.results import Results
 from kbmod.run_search import SearchRunner
@@ -172,6 +173,23 @@ class TestGpuResidentSearch(unittest.TestCase):
         self.assertGreater(np.count_nonzero(curves_host), 0)
 
         self.assertEqual(device.get_all_psi_phi_curves([]).shape, (0, 2 * stack.num_times))
+
+    def test_default_float64_psf_is_accepted(self):
+        """An ImageStackPy built without PSFs holds float64 kernels, which must work."""
+        data = _make_fake_data(width=32, height=24, num_times=3, seed=2).stack_py
+        stack = ImageStackPy(times=data.times, sci=data.sci, var=data.var)
+        self.assertEqual(stack.psfs[0].dtype, np.float64)
+        host = kb.StackSearch(stack.sci, stack.var, stack.psfs, stack.zeroed_times, -1, True)
+        search = kb.StackSearch(3, stack.height, stack.width)
+        for idx in range(3):
+            search.append_layer(stack.sci[idx], stack.var[idx], stack.psfs[idx])
+        search.finalize_layers(stack.zeroed_times)
+        trjs = [Trajectory(x=5, y=6, vx=1.0, vy=0.5), Trajectory(x=20, y=10, vx=-2.0, vy=1.5)]
+        np.testing.assert_array_equal(host.get_all_psi_phi_curves(trjs), search.get_all_psi_phi_curves(trjs))
+        # The large images are still required to be float32.
+        with self.assertRaises(TypeError):
+            search2 = kb.StackSearch(3, stack.height, stack.width)
+            search2.append_layer(stack.sci[0].astype(np.float64), stack.var[0], stack.psfs[0])
 
     def test_gpu_resident_guards(self):
         stack = _make_fake_data(width=32, height=24, num_times=3, seed=2).stack_py
