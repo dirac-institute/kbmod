@@ -304,6 +304,75 @@ class TestStreamingResults(unittest.TestCase):
         self.assertEqual(calls, [1])
         self._assert_same_tables(stock, Results.read_table(out))
 
+    def test_temporary_files(self):
+        """Temporary files sit beside the output under fixed names, are removed on success and on
+        failure, and leftovers from a killed run are cleared by the next run."""
+        out = self.dir / "tmpfiles.parquet"
+        partial = self.dir / "tmpfiles.parquet.partial"
+        batch_file = self.dir / "tmpfiles.partial-batch.parquet"
+        partial.write_bytes(b"stale")
+        batch_file.write_bytes(b"stale")
+
+        def one_row():
+            return Results.from_trajectories(
+                [Trajectory(x=1, y=2, vx=0.0, vy=0.0, flux=1.0, lh=5.0, obs_count=3)]
+            )
+
+        writer = ResultsStreamWriter(out)
+        self.assertFalse(partial.exists() or batch_file.exists())  # Stale files were cleared.
+        writer.write(one_row())
+        self.assertTrue(partial.exists())
+        self.assertFalse(batch_file.exists() or out.exists())
+        writer.close()
+        self.assertEqual(sorted(p.name for p in self.dir.glob("tmpfiles*")), ["tmpfiles.parquet"])
+        self.assertEqual(len(Results.read_table(out)), 1)
+        writer.abort()  # No effect once closed.
+        self.assertTrue(out.exists())
+
+        # An aborted run leaves nothing behind.
+        aborted = self.dir / "aborted.parquet"
+        writer = ResultsStreamWriter(aborted)
+        writer.write(one_row())
+        writer.abort()
+        self.assertEqual(list(self.dir.glob("aborted*")), [])
+
+        # The batch file can be sent elsewhere.
+        other = self.dir / "elsewhere"
+        other.mkdir()
+        seen = []
+        writer = ResultsStreamWriter(self.dir / "redirect.parquet", temp_dir=other)
+        original = writer._write_single
+        writer._write_single = lambda results, path: (seen.append(Path(path).parent), original(results, path))
+        writer.write(one_row())
+        writer.close()
+        self.assertEqual(seen, [other])
+        self.assertEqual(list(other.iterdir()), [])
+
+    def test_failure_after_the_search_drops_the_partial_file(self):
+        """A failure while finishing the file must not leave a partial file behind."""
+        out = self.dir / "fail_close.parquet"
+        work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
+        work.config = _make_config(out, streaming_results=True)
+        with mock.patch("kbmod.results.os.replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                SearchRunner().run_search_from_work_unit(work)
+        self.assertEqual(list(self.dir.glob("fail_close*")), [])
+
+    def test_validation_reports_every_conflict(self):
+        out = self.dir / "v.parquet"
+        config = _make_config(
+            out, streaming_results=True, do_clustering=True, max_results=100, compute_ra_dec=True
+        )
+        self.assertEqual(len(config.streaming_results_conflicts()), 3)
+        with self.assertLogs("kbmod.configuration", level="WARNING") as logs:
+            self.assertFalse(config.validate())
+        self.assertEqual(len(logs.output), 3)
+        # The defaults alone conflict: clustering, max_results, the stamp type and RA/dec are all on.
+        defaults = SearchConfiguration.from_dict({"streaming_results": True, "result_filename": str(out)})
+        self.assertEqual(len(defaults.streaming_results_conflicts()), 4)
+        # Any max_results at or below -1 means no limit, as in the runner.
+        self.assertTrue(_make_config(out, streaming_results=True, max_results=-5).validate())
+
     def test_separate_col_files_are_refused(self):
         out = self.dir / "sep.parquet"
         self.assertTrue(

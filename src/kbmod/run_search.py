@@ -614,6 +614,9 @@ class SearchRunner:
         try:
             if result_writer is not None:
                 keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
+                # The rows are on disk. Finish the file here (writing an empty table if nothing
+                # was kept), so that any failure up to this point drops the partial file.
+                result_writer.close(empty_results=keep)
             else:
                 # Subclasses may override do_core_search with its original signature.
                 keep = self.do_core_search(config, stack, trj_generator)
@@ -713,9 +716,7 @@ class SearchRunner:
         keep.set_mjd_utc_mid(np.array(stack.times))
 
         if result_writer is not None:
-            # The rows are already on disk. Finish the file (writing an empty table if
-            # nothing was kept) and report the count on the otherwise empty table.
-            result_writer.close(empty_results=keep)
+            # The file was finished after the search; report its row count on the empty table.
             keep.table.meta["streamed_rows"] = result_writer.num_rows
 
         if config["result_filename"] is not None:

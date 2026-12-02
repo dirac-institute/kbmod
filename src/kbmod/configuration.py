@@ -418,7 +418,11 @@ _SUPPORTED_PARAMS = [
         default_value=False,
         description=(
             "If True, write each batch of results to result_filename as it is produced instead of "
-            "building the whole table in memory. Lowers peak host memory."
+            "building the whole table in memory. Lowers peak host memory. The steps that need the "
+            "whole table are not available, and four of them are on by default, so this also "
+            "requires do_clustering=False, max_results=-1, stamp_type=None and compute_ra_dec=False "
+            "(as well as no coadds, cnn_filter, peak_offset_max, pred_line_cluster or track_filtered, "
+            "a parquet result_filename, and no separate_col_files pattern that matches a result column)."
         ),
         section="output",
         validate_func=lambda x: isinstance(x, bool),
@@ -572,8 +576,11 @@ class SearchConfiguration:
                 return False
 
         # Check the combinations the GPU-resident mode cannot support.
-        for problem in self.gpu_resident_conflicts() + self.streaming_results_conflicts():
+        # Report every conflict, not only the first.
+        problems = self.gpu_resident_conflicts() + self.streaming_results_conflicts()
+        for problem in problems:
             logger.warning(problem)
+        if problems:
             return False
 
         return True
@@ -595,7 +602,7 @@ class SearchConfiguration:
             return problems
         needs_table = {
             "do_clustering": bool(p.get("do_clustering")),
-            "max_results": p.get("max_results", -1) != -1,
+            "max_results": p.get("max_results", -1) > -1,  # The runner treats <= -1 as no limit.
             "coadds": bool(p.get("coadds")),
             "stamp_type": p.get("stamp_type") is not None,
             "save_all_stamps": bool(p.get("save_all_stamps")),

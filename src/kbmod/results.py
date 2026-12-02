@@ -8,7 +8,6 @@ import logging
 import numpy as np
 import os
 import re
-import tempfile
 import uuid
 
 from astropy.io import fits
@@ -1310,6 +1309,16 @@ class ResultsStreamWriter:
         pattern that matches a column of a batch raises a ValueError.
     overwrite : `bool`
         Overwrite an existing file. [default: True]
+    temp_dir : `str` or `Path`, optional
+        Where to write the temporary file each batch passes through. Defaults to the
+        output file's directory, so that it is never on a memory-backed ``/tmp``.
+
+    Notes
+    -----
+    Two temporary files are used, ``<filename>.partial`` (the output so far) and
+    ``<stem>.partial-batch<suffix>`` (the batch being added). Their names are fixed,
+    so a run that is killed leaves them behind and the next run writing the same
+    ``filename`` removes them. Two runs must not stream to the same file at once.
     """
 
     def __init__(
@@ -1322,6 +1331,7 @@ class ResultsStreamWriter:
         drop_columns=None,
         separate_col_files=None,
         overwrite=True,
+        temp_dir=None,
     ):
         self.filepath = Path(filename)
         if self.filepath.suffix not in (".parquet", ".parq"):
@@ -1337,10 +1347,18 @@ class ResultsStreamWriter:
         self._empty_template = None
         self.num_rows = 0
         self.num_batches = 0
-        self._partial = self.filepath.with_name(self.filepath.name + f".partial.{os.getpid()}")
+        self._partial = self.filepath.with_name(self.filepath.name + ".partial")
+        batch_dir = self.filepath.parent if temp_dir is None else Path(temp_dir)
+        self._batch_path = batch_dir / f"{self.filepath.stem}.partial-batch{self.filepath.suffix}"
+        # Remove anything an earlier, killed run of the same output left behind.
+        self._remove_temporaries()
         self._writer = None
         self._schema = None
         self._closed = False
+
+    def _remove_temporaries(self):
+        self._partial.unlink(missing_ok=True)
+        self._batch_path.unlink(missing_ok=True)
 
     def _as_extended(self, results):
         """Give a batch the column types it would have after ``Results.extend``.
@@ -1388,10 +1406,11 @@ class ResultsStreamWriter:
             if self._empty_template is None:
                 self._empty_template = results
             return
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            batch_path = Path(tmp_dir) / "batch.parquet"
-            self._write_single(self._as_extended(results), batch_path)
-            arrow_table = pq.read_table(batch_path)
+        try:
+            self._write_single(self._as_extended(results), self._batch_path)
+            arrow_table = pq.read_table(self._batch_path)
+        finally:
+            self._batch_path.unlink(missing_ok=True)
         if self._writer is None:
             self._schema = arrow_table.schema
             self._writer = pq.ParquetWriter(self._partial, self._schema, version="2.4")
@@ -1412,33 +1431,33 @@ class ResultsStreamWriter:
         if self._closed:
             return
         self._closed = True
-        if self._writer is not None:
-            self._writer.close()
-            os.replace(self._partial, self.filepath)
-        else:
-            if self._empty_template is not None:
-                empty_results = self._as_extended(self._empty_template)
-            elif empty_results is None:
-                empty_results = Results()
-            # Write beside the output and rename, so a partial file never has the final name.
-            partial = self.filepath.with_name(
-                f"{self.filepath.stem}.partial.{os.getpid()}{self.filepath.suffix}"
-            )
-            try:
-                self._write_single(empty_results, partial)
-                os.replace(partial, self.filepath)
-            finally:
-                partial.unlink(missing_ok=True)
+        try:
+            if self._writer is not None:
+                self._writer.close()
+                os.replace(self._partial, self.filepath)
+            else:
+                if self._empty_template is not None:
+                    empty_results = self._as_extended(self._empty_template)
+                elif empty_results is None:
+                    empty_results = Results()
+                # Write under a temporary name and rename, so a partial file never has the final name.
+                self._write_single(empty_results, self._batch_path)
+                os.replace(self._batch_path, self.filepath)
+        finally:
+            # After a rename these are already gone; after a failure this drops what was written.
+            self._remove_temporaries()
         logger.info(f"Streamed {self.num_rows} results in {self.num_batches} batches to {self.filepath}")
 
     def abort(self):
-        """Drop a partially written file after a failure."""
+        """Drop a partially written file after a failure. Does nothing once closed."""
+        if self._closed:
+            return
         self._closed = True
-        if self._writer is not None:
-            try:
+        try:
+            if self._writer is not None:
                 self._writer.close()
-            finally:
-                self._partial.unlink(missing_ok=True)
+        finally:
+            self._remove_temporaries()
 
 
 def write_results_to_files_destructive(
