@@ -384,6 +384,27 @@ _SUPPORTED_PARAMS = [
         section="other",
     ),
     _ParamInfo(
+        name="chunked_near_dup",
+        default_value=False,
+        description=(
+            "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
+            "results, one block of starting pixels at a time, instead of on a list of every "
+            "result. Gives the same rows in the same order with lower peak host memory."
+        ),
+        section="filtering",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
+        name="streaming_results",
+        default_value=False,
+        description=(
+            "If True, write each batch of results to result_filename as it is produced instead of "
+            "building the whole table in memory. Lowers peak host memory."
+        ),
+        section="output",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="track_filtered",
         default_value=False,
         description="If True, track the filtered objects in the results table.",
@@ -532,11 +553,47 @@ class SearchConfiguration:
                 return False
 
         # Check the combinations the GPU-resident mode cannot support.
-        for problem in self.gpu_resident_conflicts():
+        for problem in self.gpu_resident_conflicts() + self.streaming_results_conflicts():
             logger.warning(problem)
             return False
 
         return True
+
+    def streaming_results_conflicts(self):
+        """List the settings that conflict with ``streaming_results``.
+
+        The mode never holds the full result table, so every step that works
+        on the whole table after the search is rejected instead of skipped.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if not p.get("streaming_results", False):
+            return problems
+        needs_table = {
+            "do_clustering": bool(p.get("do_clustering")),
+            "max_results": p.get("max_results", -1) != -1,
+            "coadds": bool(p.get("coadds")),
+            "stamp_type": p.get("stamp_type") is not None,
+            "save_all_stamps": bool(p.get("save_all_stamps")),
+            "cnn_filter": bool(p.get("cnn_filter")),
+            "peak_offset_max": p.get("peak_offset_max") is not None,
+            "pred_line_cluster": bool(p.get("pred_line_cluster")),
+            "compute_ra_dec": bool(p.get("compute_ra_dec")),
+            "track_filtered": bool(p.get("track_filtered")),
+        }
+        for name, active in needs_table.items():
+            if active:
+                problems.append(f"streaming_results does not support {name}={p.get(name)!r}.")
+        if not p.get("result_filename"):
+            problems.append("streaming_results requires result_filename.")
+        elif not str(p.get("result_filename")).endswith((".parquet", ".parq")):
+            problems.append("streaming_results requires a parquet result_filename.")
+        return problems
 
     def gpu_resident_conflicts(self):
         """List the settings that conflict with ``gpu_resident_psi_phi``.

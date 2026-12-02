@@ -539,6 +539,35 @@ static void stack_search_bindings(py::module& m) {
                  pydocs::DOC_StackSearch_get_number_total_results)
             .def("get_results", &ks::get_results, pydocs::DOC_StackSearch_get_results)
             .def("get_all_results", &ks::get_all_results, pydocs::DOC_StackSearch_get_all_results)
+            .def(
+                    "get_results_view",
+                    [](py::object self) {
+                        // A read-only structured-array view of the result buffer (no copy and no
+                        // per-result Python objects). Valid until the results are next changed.
+                        ks& search = self.cast<ks&>();
+                        std::vector<tj>& all = search.get_all_results();
+                        py::array view(py::dtype::of<tj>(), {all.size()}, {sizeof(tj)}, all.data(), self);
+                        py::detail::array_proxy(view.ptr())->flags &= ~py::detail::npy_api::NPY_ARRAY_WRITEABLE_;
+                        return view;
+                    },
+                    "Return a read-only numpy structured view (vx, vy, lh, flux, x, y, obs_count) of all "
+                    "results without copying. The view is invalid once the results are cleared or replaced.")
+            .def(
+                    "get_results_at",
+                    [](ks& search, py::array_t<int64_t, py::array::c_style | py::array::forcecast> indices) {
+                        std::vector<tj>& all = search.get_all_results();
+                        auto idx = indices.unchecked<1>();
+                        std::vector<tj> out;
+                        out.reserve(idx.shape(0));
+                        for (py::ssize_t i = 0; i < idx.shape(0); ++i) {
+                            if (idx(i) < 0 || static_cast<uint64_t>(idx(i)) >= all.size()) {
+                                throw std::out_of_range("Result index out of bounds: " + std::to_string(idx(i)));
+                            }
+                            out.push_back(all[idx(i)]);
+                        }
+                        return out;
+                    },
+                    py::arg("indices"), "Return the results at the given indices, in the given order.")
             .def("set_results", &ks::set_results, pydocs::DOC_StackSearch_set_results)
             .def("clear_results", &ks::clear_results, pydocs::DOC_StackSearch_clear_results)
             .def("compute_max_results", &ks::compute_max_results,
