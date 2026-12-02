@@ -69,6 +69,49 @@ void PsiPhiArray::clear_from_gpu() {
     }
     gpu_array_ptr = nullptr;
     data_on_gpu = false;
+    device_only = false;  // A device-only array has no data left once it leaves the GPU.
+}
+
+void PsiPhiArray::allocate_device_only(uint64_t num_times, uint64_t height, uint64_t width) {
+    if (cpu_array_ptr != nullptr) throw std::runtime_error("CPU PsiPhi already allocated.");
+    if (data_on_gpu || gpu_array_ptr != nullptr) throw std::runtime_error("GPU psi/phi already allocated.");
+    if (!has_gpu()) throw std::runtime_error("No GPU on which to allocate the PsiPhi array.");
+    set_meta_data(4, num_times, height, width);
+#ifdef HAVE_CUDA
+    logging::getLogger("kbmod.search.psi_phi_array")
+            ->debug("Allocating device-only PsiPhiArray on GPU: " +
+                    std::to_string(get_total_array_size() / (1024 * 1024)) + " MB");
+    gpu_array_ptr = allocate_gpu_block(get_total_array_size());
+    data_on_gpu = true;
+    device_only = true;
+#else
+    throw std::runtime_error("GPU needed to allocate GPU memory");
+#endif
+}
+
+void PsiPhiArray::copy_layer_to_device(uint64_t time_index, const float* interleaved_psi_phi) {
+    if (!device_only || gpu_array_ptr == nullptr) throw std::runtime_error("PsiPhi array is not device-only.");
+    if (interleaved_psi_phi == nullptr) throw std::runtime_error("Invalid psi/phi layer pointer.");
+    if (time_index >= meta_data.num_times) {
+        throw std::runtime_error("Time index " + std::to_string(time_index) + " is out of bounds for " +
+                                 std::to_string(meta_data.num_times) + " time steps.");
+    }
+#ifdef HAVE_CUDA
+    const uint64_t layer_bytes = 2 * meta_data.pixels_per_image * meta_data.block_size;
+    void* dest = static_cast<void*>(static_cast<char*>(gpu_array_ptr) + time_index * layer_bytes);
+    copy_block_to_gpu(const_cast<void*>(static_cast<const void*>(interleaved_psi_phi)), dest, layer_bytes);
+#else
+    throw std::runtime_error("GPU needed to copy data to the GPU");
+#endif
+}
+
+void PsiPhiArray::finalize_device_only(const std::vector<double>& times) {
+    if (!device_only || gpu_array_ptr == nullptr) throw std::runtime_error("PsiPhi array is not device-only.");
+    assert_sizes_equal(times.size(), meta_data.num_times, "psi-phi number of times");
+    if (gpu_time_array.on_gpu()) throw std::runtime_error("GPU time already allocated.");
+    cpu_time_array = times;
+    gpu_time_array.resize(cpu_time_array.size());
+    gpu_time_array.copy_vector_to_gpu(cpu_time_array);
 }
 
 void PsiPhiArray::move_to_gpu() {

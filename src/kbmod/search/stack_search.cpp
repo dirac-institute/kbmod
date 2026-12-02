@@ -7,6 +7,9 @@ extern "C" void deviceSearchFilter(PsiPhiArray& psi_phi_array, SearchParameters 
 
 extern "C" void evaluateTrajectory(PsiPhiArrayMeta psi_phi_meta, void* psi_phi_vect, double* image_times,
                                    SearchParameters params, Trajectory* candidate);
+
+extern "C" void deviceGatherCurves(PsiPhiArray& psi_phi_array, Trajectory* trajectories,
+                                   uint64_t num_trajectories, float* curves_out, int* validity_out);
 #endif
 
 // A helper function to extact both the psi and phi information as a single
@@ -100,6 +103,71 @@ StackSearch::StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_i
                                          zeroed_times, allow_gpu);
     psi_phi_preloaded = false;
     timer.stop();
+}
+
+StackSearch::StackSearch(uint64_t num_times, uint64_t img_height, uint64_t img_width) : results(0) {
+    rs_logger = logging::getLogger("kbmod.search.run_search");
+    if (num_times == 0) throw std::runtime_error("No images to process.");
+    if (img_height == 0 || img_width == 0) throw std::runtime_error("Invalid image dimensions.");
+    if (num_times > MAX_NUM_IMAGES) {
+        throw std::runtime_error("Too many images for a GPU search. Max = " + std::to_string(MAX_NUM_IMAGES));
+    }
+    num_imgs = num_times;
+    width = img_width;
+    height = img_height;
+    set_default_parameters(-1);
+    psi_phi_array.allocate_device_only(num_times, img_height, img_width);
+    psi_phi_preloaded = true;  // The GPU copy is the only copy, so the search must never free it.
+    psi_phi_ready = false;
+    layers_appended = 0;
+}
+
+uint64_t StackSearch::append_layer(Image& sci, Image& var, Image& psf) {
+    if (psi_phi_ready) throw std::runtime_error("Cannot append a layer to a finalized search.");
+    if (layers_appended >= num_imgs) {
+        throw std::runtime_error("Too many layers appended. Expected " + std::to_string(num_imgs) + ".");
+    }
+    if ((uint64_t)sci.rows() != height || (uint64_t)sci.cols() != width || (uint64_t)var.rows() != height ||
+        (uint64_t)var.cols() != width) {
+        throw std::runtime_error("Layer dimensions do not match the search dimensions.");
+    }
+    Image psi = generate_psi(sci, var, psf, true);
+    Image phi = generate_phi(var, psf, true);
+
+    // Same interleaved layout and copy order as the host float array.
+    layer_buffer.resize(2 * (uint64_t)height * (uint64_t)width);
+    uint64_t current_index = 0;
+    for (uint64_t row = 0; row < height; ++row) {
+        for (uint64_t col = 0; col < width; ++col) {
+            layer_buffer[current_index++] = psi(row, col);
+            layer_buffer[current_index++] = phi(row, col);
+        }
+    }
+    psi_phi_array.copy_layer_to_device(layers_appended, layer_buffer.data());
+    return layers_appended++;
+}
+
+void StackSearch::finalize_layers(std::vector<double>& new_zeroed_times) {
+    if (psi_phi_ready) throw std::runtime_error("Search layers are already finalized.");
+    if (layers_appended != num_imgs) {
+        throw std::runtime_error("Expected " + std::to_string(num_imgs) + " layers but " +
+                                 std::to_string(layers_appended) + " were appended.");
+    }
+    if (new_zeroed_times.size() != num_imgs) {
+        throw std::runtime_error("The number of layers and zeroed times do not match. Layers: " +
+                                 std::to_string(num_imgs) + ", Zeroed Times: " +
+                                 std::to_string(new_zeroed_times.size()));
+    }
+    psi_phi_array.finalize_device_only(new_zeroed_times);
+    zeroed_times = new_zeroed_times;
+    std::vector<float>().swap(layer_buffer);  // Release the build buffer.
+    psi_phi_ready = true;
+}
+
+void StackSearch::assert_psi_phi_ready() const {
+    if (!psi_phi_ready) {
+        throw std::runtime_error("GPU-resident psi/phi build is not finalized. Call finalize_layers() first.");
+    }
 }
 
 StackSearch::~StackSearch() {
@@ -200,6 +268,7 @@ void StackSearch::set_start_bounds_y(int y_min, int y_max) {
 }
 
 void StackSearch::preload_psi_phi_array() {
+    assert_psi_phi_ready();
     if (!psi_phi_array.on_gpu()) {
         psi_phi_array.move_to_gpu();
         psi_phi_preloaded = true;
@@ -207,6 +276,9 @@ void StackSearch::preload_psi_phi_array() {
 }
 
 void StackSearch::unload_psi_phi_array() {
+    if (psi_phi_array.is_device_only()) {
+        throw std::runtime_error("A GPU-resident psi/phi array cannot be unloaded: there is no host copy.");
+    }
     if (psi_phi_array.on_gpu()) {
         psi_phi_array.clear_from_gpu();
         psi_phi_preloaded = false;
@@ -219,6 +291,10 @@ void StackSearch::unload_psi_phi_array() {
 // --------------------------------------------
 
 void StackSearch::evaluate_single_trajectory(Trajectory& trj, bool use_kernel) {
+    assert_psi_phi_ready();
+    if (psi_phi_array.is_device_only()) {
+        throw std::runtime_error("Single trajectory evaluation needs a host psi/phi array.");
+    }
     if (!use_kernel) {
         evaluate_trajectory_cpu(psi_phi_array, trj);
     } else {
@@ -247,6 +323,10 @@ Trajectory StackSearch::search_linear_trajectory(int x, int y, float vx, float v
 }
 
 void StackSearch::search_all(std::vector<Trajectory>& search_list, bool on_gpu) {
+    assert_psi_phi_ready();
+    if (psi_phi_array.is_device_only() && !on_gpu) {
+        throw std::runtime_error("A GPU-resident psi/phi array can only be searched on the GPU.");
+    }
     // Prepare the input data (psi/phi and candidate lists).
     TrajectoryList candidate_list = TrajectoryList(search_list);
     uint64_t max_results = compute_max_results();
@@ -330,8 +410,17 @@ uint64_t StackSearch::compute_max_results() {
 
 ImageI StackSearch::get_pixel_invalidity_reason(const std::vector<Trajectory>& trajectories) {
     // Allocate a (num_trj, num_times) image to store the validity reasons.
+    assert_psi_phi_ready();
     const unsigned int num_trj = trajectories.size();
     ImageI results = ImageI::Zero(num_trj, num_imgs);
+    if (psi_phi_array.is_device_only()) {
+        // There is no host array to read, so look the values up on the GPU.
+#ifdef HAVE_CUDA
+        deviceGatherCurves(psi_phi_array, const_cast<Trajectory*>(trajectories.data()), num_trj, nullptr,
+                           results.data());
+#endif
+        return results;
+    }
 
 #pragma omp parallel for schedule(dynamic)
     for (int i = 0; i < num_trj; ++i) {
@@ -349,8 +438,17 @@ ImageI StackSearch::get_pixel_invalidity_reason(const std::vector<Trajectory>& t
 
 Image StackSearch::get_all_psi_phi_curves(const std::vector<Trajectory>& trajectories) {
     // Allocate a (num_trj, 2 * num_times) image to store the curves for all the trajectories.
+    assert_psi_phi_ready();
     const unsigned int num_trj = trajectories.size();
     Image results = Image::Zero(num_trj, 2 * num_imgs);
+    if (psi_phi_array.is_device_only()) {
+        // There is no host array to read, so look the values up on the GPU.
+#ifdef HAVE_CUDA
+        deviceGatherCurves(psi_phi_array, const_cast<Trajectory*>(trajectories.data()), num_trj,
+                           results.data(), nullptr);
+#endif
+        return results;
+    }
 
 #pragma omp parallel for schedule(dynamic)
     for (int i = 0; i < num_trj; ++i) {
@@ -396,6 +494,14 @@ static void stack_search_bindings(py::module& m) {
             .def(py::init<iv&, iv&, iv&, dv&, int, bool>(), py::arg("sci_imgs"), py::arg("var_imgs"),
                  py::arg("psf_kernels"), py::arg("zeroed_times"), py::arg("num_bytes") = -1,
                  py::arg("allow_gpu") = true)
+            .def(py::init<uint64_t, uint64_t, uint64_t>(), py::arg("num_times"), py::arg("height"),
+                 py::arg("width"))
+            .def("append_layer", &ks::append_layer, py::arg("sci").noconvert(true),
+                 py::arg("var").noconvert(true), py::arg("psf").noconvert(true))
+            .def("finalize_layers", &ks::finalize_layers, py::arg("zeroed_times"))
+            .def_property_readonly("gpu_resident", &ks::gpu_resident)
+            .def_property_readonly("layers_finalized", &ks::layers_finalized)
+            .def_property_readonly("num_layers_appended", &ks::num_layers_appended)
             .def_property_readonly("num_images", &ks::num_images)
             .def_property_readonly("height", &ks::get_image_height)
             .def_property_readonly("width", &ks::get_image_width)
