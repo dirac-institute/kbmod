@@ -635,6 +635,41 @@ class test_run_search(unittest.TestCase):
             self.assertEqual(len(table.meta["data_loc"]), 7)
             self.assertEqual(table.meta["filter"], ["a", "c", "f", "g", "h", "i", "j"])
 
+    def test_search_runner_saves_wcs(self):
+        """The WorkUnit's global WCS is returned with the results and saved in the result file."""
+        wcs = make_fake_wcs(20.0, -5.0, 10, 15, deg_per_pixel=0.001)
+        expected = dict(wcs.to_header(relax=True))
+
+        with tempfile.TemporaryDirectory() as dir_name:
+            # With results and with none, in both table formats.
+            for lh_level, file_name in (
+                (0.0, "found.ecsv"),
+                (0.0, "found.parquet"),
+                (1.0e9, "empty.parquet"),
+            ):
+                fake_ds = FakeDataSet(15, 10, create_fake_times(10, t0=60676.0))
+                fake_ds.set_wcs(wcs)
+                work = fake_ds.get_work_unit()
+                work.config.set("cnn_filter", False)
+                work.config.set("cpu_only", True)
+                work.config.set("do_clustering", False)
+                work.config.set("compute_ra_dec", False)
+                work.config.set("generator_config", {"name": "SingleVelocitySearch", "vx": 0.0, "vy": 0.0})
+                work.config.set("lh_level", lh_level)
+                work.config.set("num_obs", 5)
+                work.config.set("pred_line_cluster", False)
+                res_file = f"{dir_name}/{file_name}"
+                work.config.set("result_filename", res_file)
+
+                results = SearchRunner().run_search_from_work_unit(work)
+                self.assertEqual(len(results) == 0, lh_level > 1.0, file_name)
+                self.assertIsNotNone(results.wcs, file_name)
+
+                saved = Results.read_table(res_file)
+                self.assertIsNotNone(saved.wcs, file_name)
+                self.assertEqual(dict(saved.wcs.to_header(relax=True)), expected, file_name)
+                self.assertEqual(tuple(saved.wcs.pixel_shape), tuple(wcs.pixel_shape), file_name)
+
     def test_run_search_timeout(self):
         # Create a small fake data set.
         num_times = 20

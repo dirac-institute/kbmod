@@ -578,7 +578,8 @@ class SearchRunner:
         # Append additional information derived from the WorkUnit if one is provided,
         # including a global WCS and per-time (RA, dec) predictions for each image.
         if workunit is not None:
-            keep.table.wcs = workunit.wcs
+            # Results.write_table saves the WCS held by the Results object (not by its table).
+            keep.wcs = workunit.wcs
             if config["compute_ra_dec"]:
                 self._start_phase("append_positions_to_results")
                 append_positions_to_results(workunit, keep)
