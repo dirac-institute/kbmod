@@ -227,6 +227,18 @@ _SUPPORTED_PARAMS = [
         validate_func=lambda x: isinstance(x, bool),
     ),
     _ParamInfo(
+        name="dump_candidates",
+        default_value=False,
+        description=(
+            "If True, stop after the near-duplicate prefilter and write every remaining "
+            "candidate with its psi/phi curves to an Arrow file beside result_filename "
+            "instead of filtering them and writing the result table. Sigma-G filtering and "
+            "everything after it are left to a later, CPU-only step that reads the dump."
+        ),
+        section="output",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="gpu_resident_psi_phi",
         default_value=False,
         description=(
@@ -535,6 +547,13 @@ class SearchConfiguration:
         for problem in self.gpu_resident_conflicts():
             logger.warning(problem)
             return False
+        if self._params.get("dump_candidates", False):
+            if not self._params.get("result_filename"):
+                logger.warning("dump_candidates requires result_filename.")
+                return False
+            if not self._params.get("generate_psi_phi", True):
+                logger.warning("dump_candidates requires generate_psi_phi.")
+                return False
 
         return True
 
