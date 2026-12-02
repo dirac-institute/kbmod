@@ -33,6 +33,22 @@ void fill_psi_phi_array_from_image_arrays(PsiPhiArray& result_data, int num_byte
                                           std::vector<Image>& psf_kernels,
                                           std::vector<double>& zeroed_times, bool allow_gpu = true);
 
+// --- Incremental (streaming) construction of a float PsiPhiArray ---
+// These let a caller build the array one time step at a time without holding
+// the science, variance, or temporary psi/phi images for the whole stack.
+
+// Allocate an uninitialized float array with room for max_times time steps.
+void allocate_float_psi_phi_array(PsiPhiArray& result_data, uint64_t max_times, uint64_t height,
+                                  uint64_t width);
+
+// Write one time step's psi and phi images into slot time_index.
+void set_float_psi_phi_layer(PsiPhiArray& result_data, uint64_t time_index, const Image& psi,
+                             const Image& phi);
+
+// Shrink the array to the first num_times time steps and set the times.
+void finalize_float_psi_phi_array(PsiPhiArray& result_data, uint64_t num_times,
+                                  const std::vector<double>& zeroed_times);
+
 } /* namespace search */
 
 #endif /* PSI_PHI_ARRAY_UTILS_ */

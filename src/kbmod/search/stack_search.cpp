@@ -102,6 +102,56 @@ StackSearch::StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_i
     timer.stop();
 }
 
+StackSearch::StackSearch(uint64_t max_times, uint64_t img_height, uint64_t img_width) : results(0) {
+    rs_logger = logging::getLogger("kbmod.search.run_search");
+    if (max_times == 0) throw std::runtime_error("No images to process.");
+    if (img_height == 0 || img_width == 0) throw std::runtime_error("Invalid image dimensions.");
+    num_imgs = 0;
+    width = img_width;
+    height = img_height;
+    set_default_parameters(-1);
+    allocate_float_psi_phi_array(psi_phi_array, max_times, img_height, img_width);
+    psi_phi_preloaded = false;
+    psi_phi_ready = false;
+    layers_appended = 0;
+}
+
+uint64_t StackSearch::append_layer(Image& sci, Image& var, Image& psf, bool allow_gpu) {
+    if (psi_phi_ready) throw std::runtime_error("Cannot append a layer to a finalized search.");
+    if (layers_appended >= psi_phi_array.get_num_times()) {
+        throw std::runtime_error("Too many layers appended. Allocated " +
+                                 std::to_string(psi_phi_array.get_num_times()) + ".");
+    }
+    if ((uint64_t)sci.rows() != height || (uint64_t)sci.cols() != width || (uint64_t)var.rows() != height ||
+        (uint64_t)var.cols() != width) {
+        throw std::runtime_error("Layer dimensions do not match the search dimensions.");
+    }
+    Image psi = generate_psi(sci, var, psf, allow_gpu);
+    Image phi = generate_phi(var, psf, allow_gpu);
+    set_float_psi_phi_layer(psi_phi_array, layers_appended, psi, phi);
+    return layers_appended++;
+}
+
+void StackSearch::finalize_layers(std::vector<double>& new_zeroed_times) {
+    if (psi_phi_ready) throw std::runtime_error("Search layers are already finalized.");
+    if (layers_appended == 0) throw std::runtime_error("No images to process.");
+    if (new_zeroed_times.size() != layers_appended) {
+        throw std::runtime_error("The number of appended layers and zeroed times do not match. Layers: " +
+                                 std::to_string(layers_appended) + ", Zeroed Times: " +
+                                 std::to_string(new_zeroed_times.size()));
+    }
+    finalize_float_psi_phi_array(psi_phi_array, layers_appended, new_zeroed_times);
+    zeroed_times = new_zeroed_times;
+    num_imgs = layers_appended;
+    psi_phi_ready = true;
+}
+
+void StackSearch::assert_psi_phi_ready() const {
+    if (!psi_phi_ready) {
+        throw std::runtime_error("Streaming psi/phi build is not finalized. Call finalize_layers() first.");
+    }
+}
+
 StackSearch::~StackSearch() {
     // Clear the memory allocated for psi and phi.
     if (psi_phi_array.on_gpu()) {
@@ -200,6 +250,7 @@ void StackSearch::set_start_bounds_y(int y_min, int y_max) {
 }
 
 void StackSearch::preload_psi_phi_array() {
+    assert_psi_phi_ready();
     if (!psi_phi_array.on_gpu()) {
         psi_phi_array.move_to_gpu();
         psi_phi_preloaded = true;
@@ -219,6 +270,7 @@ void StackSearch::unload_psi_phi_array() {
 // --------------------------------------------
 
 void StackSearch::evaluate_single_trajectory(Trajectory& trj, bool use_kernel) {
+    assert_psi_phi_ready();
     if (!use_kernel) {
         evaluate_trajectory_cpu(psi_phi_array, trj);
     } else {
@@ -247,6 +299,7 @@ Trajectory StackSearch::search_linear_trajectory(int x, int y, float vx, float v
 }
 
 void StackSearch::search_all(std::vector<Trajectory>& search_list, bool on_gpu) {
+    assert_psi_phi_ready();
     // Prepare the input data (psi/phi and candidate lists).
     TrajectoryList candidate_list = TrajectoryList(search_list);
     uint64_t max_results = compute_max_results();
@@ -329,6 +382,7 @@ uint64_t StackSearch::compute_max_results() {
 
 
 ImageI StackSearch::get_pixel_invalidity_reason(const std::vector<Trajectory>& trajectories) {
+    assert_psi_phi_ready();
     // Allocate a (num_trj, num_times) image to store the validity reasons.
     const unsigned int num_trj = trajectories.size();
     ImageI results = ImageI::Zero(num_trj, num_imgs);
@@ -348,6 +402,7 @@ ImageI StackSearch::get_pixel_invalidity_reason(const std::vector<Trajectory>& t
 
 
 Image StackSearch::get_all_psi_phi_curves(const std::vector<Trajectory>& trajectories) {
+    assert_psi_phi_ready();
     // Allocate a (num_trj, 2 * num_times) image to store the curves for all the trajectories.
     const unsigned int num_trj = trajectories.size();
     Image results = Image::Zero(num_trj, 2 * num_imgs);
@@ -396,6 +451,13 @@ static void stack_search_bindings(py::module& m) {
             .def(py::init<iv&, iv&, iv&, dv&, int, bool>(), py::arg("sci_imgs"), py::arg("var_imgs"),
                  py::arg("psf_kernels"), py::arg("zeroed_times"), py::arg("num_bytes") = -1,
                  py::arg("allow_gpu") = true)
+            .def(py::init<uint64_t, uint64_t, uint64_t>(), py::arg("max_times"), py::arg("height"),
+                 py::arg("width"))
+            .def("append_layer", &ks::append_layer, py::arg("sci").noconvert(true),
+                 py::arg("var").noconvert(true), py::arg("psf").noconvert(true), py::arg("allow_gpu") = true)
+            .def("finalize_layers", &ks::finalize_layers, py::arg("zeroed_times"))
+            .def_property_readonly("layers_finalized", &ks::layers_finalized)
+            .def_property_readonly("num_layers_appended", &ks::num_layers_appended)
             .def_property_readonly("num_images", &ks::num_images)
             .def_property_readonly("height", &ks::get_image_height)
             .def_property_readonly("width", &ks::get_image_width)

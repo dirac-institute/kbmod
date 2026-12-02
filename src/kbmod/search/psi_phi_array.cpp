@@ -430,6 +430,71 @@ void fill_psi_phi_array_from_image_arrays(PsiPhiArray& result_data, int num_byte
     fill_psi_phi_array(result_data, num_bytes, psi_images, phi_images, zeroed_times);
 }
 
+void allocate_float_psi_phi_array(PsiPhiArray& result_data, uint64_t max_times, uint64_t height,
+                                  uint64_t width) {
+    if (result_data.get_cpu_array_ptr() != nullptr) {
+        throw std::runtime_error("CPU PsiPhi already allocated.");
+    }
+    result_data.set_meta_data(4, max_times, height, width);
+    logging::getLogger("kbmod.search.psi_phi_array")
+            ->debug("Allocating CPU memory for streaming float PsiPhi array using " +
+                    std::to_string(result_data.get_total_array_size()) + " bytes");
+    float* encoded = (float*)malloc(result_data.get_total_array_size());
+    if (encoded == nullptr) {
+        throw std::runtime_error("Unable to allocate space for CPU PsiPhi array.");
+    }
+    result_data.set_cpu_array_ptr((void*)encoded);
+}
+
+void set_float_psi_phi_layer(PsiPhiArray& result_data, uint64_t time_index, const Image& psi,
+                             const Image& phi) {
+    float* encoded = (float*)result_data.get_cpu_array_ptr();
+    if (encoded == nullptr) throw std::runtime_error("CPU PsiPhi array is not allocated.");
+    if (result_data.get_num_bytes() != 4) throw std::runtime_error("Streaming PsiPhi requires float encoding.");
+    if (time_index >= result_data.get_num_times()) {
+        throw std::runtime_error("Time index " + std::to_string(time_index) + " is out of bounds for " +
+                                 std::to_string(result_data.get_num_times()) + " allocated time steps.");
+    }
+    const uint64_t height = result_data.get_height();
+    const uint64_t width = result_data.get_width();
+    if ((uint64_t)psi.rows() != height || (uint64_t)psi.cols() != width || (uint64_t)phi.rows() != height ||
+        (uint64_t)phi.cols() != width) {
+        throw std::runtime_error("Inconsistent image sizes in psi or phi layer.");
+    }
+
+    // Same interleaved layout and copy order as set_float_cpu_psi_phi_array.
+    uint64_t current_index = 2 * result_data.get_pixels_per_image() * time_index;
+    for (uint64_t row = 0; row < height; ++row) {
+        for (uint64_t col = 0; col < width; ++col) {
+            encoded[current_index++] = psi(row, col);
+            encoded[current_index++] = phi(row, col);
+        }
+    }
+}
+
+void finalize_float_psi_phi_array(PsiPhiArray& result_data, uint64_t num_times,
+                                  const std::vector<double>& zeroed_times) {
+    void* data = result_data.get_cpu_array_ptr();
+    if (data == nullptr) throw std::runtime_error("CPU PsiPhi array is not allocated.");
+    if (num_times == 0 || num_times > result_data.get_num_times()) {
+        throw std::runtime_error("Invalid number of time steps to finalize: " + std::to_string(num_times));
+    }
+    assert_sizes_equal(zeroed_times.size(), num_times, "streaming psi/phi layers and zeroed times");
+    const uint64_t height = result_data.get_height();
+    const uint64_t width = result_data.get_width();
+
+    // Detach the pointer so the meta data can be reset to the final size.
+    result_data.set_cpu_array_ptr(nullptr);
+    result_data.set_meta_data(4, num_times, height, width);
+    void* shrunk = realloc(data, result_data.get_total_array_size());
+    if (shrunk == nullptr) {
+        free(data);
+        throw std::runtime_error("Unable to resize the CPU PsiPhi array.");
+    }
+    result_data.set_cpu_array_ptr(shrunk);
+    result_data.set_time_array(zeroed_times);
+}
+
 // -------------------------------------------
 // --- Python definitions --------------------
 // -------------------------------------------

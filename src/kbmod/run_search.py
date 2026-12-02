@@ -17,9 +17,11 @@ from .filters.sns_filters import peak_offset_filter, predictive_line_cluster
 from .filters.stamp_filters import append_all_stamps, append_coadds, filter_stamps_by_cnn
 from .search import InvalidPixelReason
 from .reprojection_utils import invert_correct_parallax_vectorized
-from .results import Results, write_results_to_files_destructive
+from .results import Results, ResultsStreamWriter, write_results_to_files_destructive
 from .trajectory_generator import create_trajectory_generator, generate_all_trajectories
 from .trajectory_utils import predict_pixel_locations
+from .core.image_stack_py import ImageStackPy
+from .work_unit import load_layered_image_from_shard
 
 logger = kb.Logging.getLogger(__name__)
 
@@ -262,7 +264,7 @@ class SearchRunner:
             else:
                 print(f"    Memory End (mb) = Unfinished")
 
-    def load_and_filter_results(self, search, config, batch_size=100_000):
+    def load_and_filter_results(self, search, config, batch_size=100_000, result_writer=None):
         """This function loads results that are output by the grid search.
         It can then generate psi + phi curves and perform sigma-G filtering
         (depending on the parameter settings).
@@ -277,6 +279,9 @@ class SearchRunner:
             The number of results to load at once. This is used to limit the
             memory usage when loading results.
             Default is 100000.
+        result_writer : `ResultsStreamWriter`, optional
+            If provided, each batch is written out as it is produced and the
+            returned `Results` is empty.
 
         Returns
         -------
@@ -351,7 +356,11 @@ class SearchRunner:
 
             # Append the unfiltered results to the final table.
             logger.debug(f"Added {len(batch_results)} results from batch [{batch_start}, {batch_end}).")
-            keep.extend(batch_results)
+            if result_writer is not None:
+                result_writer.write(batch_results)
+                del batch_results
+            else:
+                keep.extend(batch_results)
             batch_start += batch_size
 
         # Save the timing information.
@@ -360,7 +369,7 @@ class SearchRunner:
         # Return the extracted and unfiltered results.
         return keep
 
-    def do_core_search(self, config, stack, trj_generator):
+    def do_core_search(self, config, stack, trj_generator, search=None, result_writer=None):
         """Performs search on the GPU.
 
         Parameters
@@ -371,26 +380,32 @@ class SearchRunner:
             The stack of image data.
         trj_generator : `TrajectoryGenerator`
             The object to generate the candidate trajectories for each pixel.
+        search : `kb.StackSearch`, optional
+            An already built search object (the streaming psi/phi build). If None,
+            the search is built from ``stack``.
+        result_writer : `ResultsStreamWriter`, optional
+            If provided, result batches are written out as they are produced.
 
         Returns
         -------
         keep : `Results`
-            The results.
+            The results. Empty if ``result_writer`` is provided.
         """
         self._start_phase("do_core_search")
 
         use_gpu = not config["cpu_only"]
-        if use_gpu and not check_gpu_memory(config, stack, trj_generator):
-            raise ValueError("Insufficient GPU memory to conduct the search.")
+        if search is None:
+            if use_gpu and not check_gpu_memory(config, stack, trj_generator):
+                raise ValueError("Insufficient GPU memory to conduct the search.")
 
-        # Create the search object which will hold intermediate data and results.
-        search = kb.StackSearch(
-            stack.sci,
-            stack.var,
-            stack.psfs,
-            stack.zeroed_times,
-            config["encode_num_bytes"],
-        )
+            # Create the search object which will hold intermediate data and results.
+            search = kb.StackSearch(
+                stack.sci,
+                stack.var,
+                stack.psfs,
+                stack.zeroed_times,
+                config["encode_num_bytes"],
+            )
         configure_kb_search_stack(search, config)
 
         # Generate the candidates and remove any duplicates (if needed).
@@ -412,7 +427,10 @@ class SearchRunner:
         self._end_phase("grid search")
 
         # Load the results.
-        keep = self.load_and_filter_results(search, config)
+        if result_writer is not None:
+            keep = self.load_and_filter_results(search, config, result_writer=result_writer)
+        else:
+            keep = self.load_and_filter_results(search, config)
 
         # Delete the search object to force the memory cleanup.
         # Of the psi/phi images on CPU and GPU.
@@ -463,15 +481,25 @@ class SearchRunner:
 
         # Filter invalid images if needed. We do this at the WorkUnit level if one is provided
         # so that the metadata is correctly handled. Otherwise we just filter the image stack.
-        masked_fractions = stack.get_masked_fractions()
-        keep_mask = np.ones(stack.num_times, dtype=bool)
-        if config["max_masked_pixels"] < 1.0:
-            keep_mask = masked_fractions <= config["max_masked_pixels"]
+        streaming_search = None
+        if config["streaming_psi_phi"]:
+            # Build the psi/phi array one image at a time. The images are read, filtered
+            # and convolved here, so no full image stack is ever held.
+            streaming_search, input_times, masked_fractions, keep_mask = self._build_streaming_search(
+                config, workunit
+            )
+            stack = None
+        else:
+            masked_fractions = stack.get_masked_fractions()
+            keep_mask = np.ones(stack.num_times, dtype=bool)
+            if config["max_masked_pixels"] < 1.0:
+                keep_mask = masked_fractions <= config["max_masked_pixels"]
+            input_times = np.asarray(stack.times)
         image_selection = {
             "version": 1,
             "stage": "max_masked_pixels",
             "threshold": float(config["max_masked_pixels"]),
-            "input_mjd_utc_mid": np.asarray(stack.times).tolist(),
+            "input_mjd_utc_mid": np.asarray(input_times).tolist(),
             "masked_fractions": masked_fractions.tolist(),
             "kept_indices": np.flatnonzero(keep_mask).tolist(),
         }
@@ -479,10 +507,21 @@ class SearchRunner:
             logger.debug(f"Filtering images from the stack. Keeping: {keep_mask}")
             if workunit is not None:
                 workunit.filter_images(keep_mask)
-                stack = workunit.im_stack
+                if streaming_search is None:
+                    stack = workunit.im_stack
             else:
                 stack.filter_images(keep_mask)
-        logger.debug(f"Number of images to use in search: {stack.num_times}")
+
+        # The times and dimensions of the images that will be searched.
+        if streaming_search is not None:
+            stack_times = np.asarray(input_times)[keep_mask]
+            num_img = int(streaming_search.num_images)
+            width, height = int(streaming_search.width), int(streaming_search.height)
+        else:
+            stack_times = np.asarray(stack.times)
+            num_img = stack.num_times
+            width, height = stack.width, stack.height
+        logger.debug(f"Number of images to use in search: {num_img}")
 
         # Determine how many images have at least 10% valid pixels.  Make sure
         # num_obs is no larger than 80% of the valid images.
@@ -502,7 +541,27 @@ class SearchRunner:
         # Perform the actual search.
         if trj_generator is None:
             trj_generator = create_trajectory_generator(config, work_unit=None)
-        keep = self.do_core_search(config, stack, trj_generator)
+        result_writer = None
+        if config["streaming_results"]:
+            # The table meta data depends only on the inputs, so it can be fixed before the search.
+            result_writer = ResultsStreamWriter(
+                config["result_filename"],
+                extra_meta=self._result_meta(extra_meta, workunit, num_img, width, height, image_selection),
+                wcs=None if workunit is None else workunit.wcs,
+                mjd_utc_mid=stack_times,
+                table_meta={"image_selection": image_selection},
+                drop_columns=config["drop_columns"],
+            )
+        try:
+            keep = self.do_core_search(
+                config, stack, trj_generator, search=streaming_search, result_writer=result_writer
+            )
+        except:
+            if result_writer is not None:
+                result_writer.abort()
+            raise
+        finally:
+            streaming_search = None  # Drop this reference so the psi/phi array can be freed.
 
         if config["do_clustering"] and len(keep) > 1:
             self._start_phase("clustering")
@@ -510,7 +569,7 @@ class SearchRunner:
                 "cluster_type": config["cluster_type"],
                 "cluster_eps": config["cluster_eps"],
                 "cluster_v_scale": config["cluster_v_scale"],
-                "times": np.asarray(stack.times),
+                "times": stack_times,
             }
             apply_clustering(keep, cluster_params)
             self._end_phase("clustering")
@@ -553,7 +612,7 @@ class SearchRunner:
             if len(config["pred_line_params"]) != 3:
                 raise ValueError("Exactly three predictive line cluster parameters must be set")
             dist_lim, min_samp, proc_distance = config["pred_line_params"]
-            predictive_line_cluster(keep, stack.times, dist_lim, min_samp, proc_distance)
+            predictive_line_cluster(keep, stack_times, dist_lim, min_samp, proc_distance)
             self._end_phase("predictive_line_clustering")
 
         # if CNN is enabled, add the classification and probabilities to the results.
@@ -584,35 +643,29 @@ class SearchRunner:
                 append_positions_to_results(workunit, keep)
                 self._end_phase("append_positions_to_results")
 
-        num_img = stack.num_times
-
         # Create and save any additional meta data that should be saved with the results,
         # including special fields to retrieve from the WorkUnit (if provided).
         self._start_phase("write results")
-        if extra_meta is not None:
-            meta_to_save = extra_meta.copy()
-        else:
-            meta_to_save = {}
-        if workunit is not None:
-            wu_meta = workunit.get_constituent_meta(["visit", "filter", "data_loc", "dataId", "color_scale"])
-            meta_to_save.update(wu_meta)
-        meta_to_save["num_img"] = num_img
-        meta_to_save["dims"] = stack.width, stack.height
-        # Record even when no output file is requested, including empty results.
-        # Override caller metadata so it cannot replace the measured selection.
-        meta_to_save["image_selection"] = image_selection
+        meta_to_save = self._result_meta(extra_meta, workunit, num_img, width, height, image_selection)
         keep.table.meta["image_selection"] = image_selection
-        keep.set_mjd_utc_mid(np.array(stack.times))
+        keep.set_mjd_utc_mid(np.array(stack_times))
+
+        if result_writer is not None:
+            # The rows are already on disk. Finish the file (writing an empty table if
+            # nothing was kept) and report the count on the otherwise empty table.
+            result_writer.close(empty_results=keep)
+            keep.table.meta["streamed_rows"] = result_writer.num_rows
 
         if config["result_filename"] is not None:
-            write_results_to_files_destructive(
-                config["result_filename"],
-                keep,
-                extra_meta=meta_to_save,
-                separate_col_files=config["separate_col_files"],
-                drop_columns=config["drop_columns"],
-                overwrite=True,
-            )
+            if result_writer is None:
+                write_results_to_files_destructive(
+                    config["result_filename"],
+                    keep,
+                    extra_meta=meta_to_save,
+                    separate_col_files=config["separate_col_files"],
+                    drop_columns=config["drop_columns"],
+                    overwrite=True,
+                )
 
             if config["save_config"]:
                 # create provenance directory write out the config file
@@ -634,6 +687,79 @@ class SearchRunner:
 
         return keep
 
+    @staticmethod
+    def _result_meta(extra_meta, workunit, num_img, width, height, image_selection):
+        """Build the meta data saved with a results table."""
+        meta_to_save = extra_meta.copy() if extra_meta is not None else {}
+        if workunit is not None:
+            wu_meta = workunit.get_constituent_meta(["visit", "filter", "data_loc", "dataId", "color_scale"])
+            meta_to_save.update(wu_meta)
+        meta_to_save["num_img"] = num_img
+        meta_to_save["dims"] = width, height
+        # Record even when no output file is requested, including empty results.
+        # Override caller metadata so it cannot replace the measured selection.
+        meta_to_save["image_selection"] = image_selection
+        return meta_to_save
+
+    def _build_streaming_search(self, config, workunit):
+        """Build a `kb.StackSearch` one image at a time from a lazily loaded WorkUnit.
+
+        Each shard is read, masked and checked against ``max_masked_pixels`` exactly
+        as the in-memory path does, and its psi/phi images are written straight into
+        the search's array. Only one image is held at a time.
+
+        Parameters
+        ----------
+        config : `SearchConfiguration`
+            The configuration parameters
+        workunit : `WorkUnit`
+            A lazily loaded, sharded WorkUnit.
+
+        Returns
+        -------
+        search : `kb.StackSearch`
+            The search object, ready to configure and run.
+        input_times : `numpy.ndarray`
+            The time of every input image (before filtering).
+        masked_fractions : `numpy.ndarray`
+            The masked fraction of every input image.
+        keep_mask : `numpy.ndarray`
+            Which input images were kept.
+        """
+        if workunit is None or not workunit.lazy or not workunit.file_paths:
+            raise ValueError("streaming_psi_phi requires a lazily loaded, sharded WorkUnit.")
+        problems = config.streaming_conflicts()
+        if problems:
+            raise ValueError(" ".join(problems))
+        self._start_phase("streaming psi/phi build")
+
+        height, width = workunit.get_lazy_image_shape()
+        num_input = len(workunit.file_paths)
+        threshold = config["max_masked_pixels"]
+        search = kb.StackSearch(num_input, height, width)
+        input_times = np.zeros(num_input, dtype=float)
+        masked_fractions = np.zeros(num_input, dtype=float)
+        keep_mask = np.ones(num_input, dtype=bool)
+        for idx, file_path in enumerate(workunit.file_paths):
+            self._check_timeout()
+            layer = ImageStackPy()
+            layer.append_layered_image(load_layered_image_from_shard(file_path))
+            input_times[idx] = layer.times[0]
+            masked_fractions[idx] = layer.get_masked_fractions()[0]
+            if threshold < 1.0:
+                keep_mask[idx] = masked_fractions[idx] <= threshold
+            if keep_mask[idx]:
+                search.append_layer(layer.sci[0], layer.var[0], layer.psfs[0])
+            del layer
+
+        if not np.any(keep_mask):
+            raise ValueError("No valid images in input.")
+        kept_times = input_times[keep_mask]
+        search.finalize_layers(kept_times - kept_times[0])
+        logger.info(f"Built psi/phi for {search.num_images} of {num_input} images by streaming.")
+        self._end_phase("streaming psi/phi build")
+        return search, input_times, masked_fractions, keep_mask
+
     def run_search_from_work_unit(self, work):
         """Run a KBMOD search from a WorkUnit object.
 
@@ -647,6 +773,12 @@ class SearchRunner:
         keep : `Results`
             The results.
         """
+        if work.config["streaming_psi_phi"]:
+            if not work.lazy:
+                raise ValueError("streaming_psi_phi requires a lazily loaded, sharded WorkUnit.")
+            # No pixels are loaded, so give the empty stack the image shape that the
+            # trajectory generator needs to locate the image center.
+            work.im_stack.height, work.im_stack.width = work.get_lazy_image_shape()
         trj_generator = create_trajectory_generator(work.config, work_unit=work)
         if work.config["color_scale"] is not None:
             work.im_stack.apply_color_scaling(work.config["color_scale"])

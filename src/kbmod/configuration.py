@@ -370,6 +370,26 @@ _SUPPORTED_PARAMS = [
         section="other",
     ),
     _ParamInfo(
+        name="streaming_psi_phi",
+        default_value=False,
+        description=(
+            "If True, build the psi/phi array one image at a time from a lazily loaded, sharded "
+            "WorkUnit instead of loading every image first. Lowers peak host memory."
+        ),
+        section="core",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
+        name="streaming_results",
+        default_value=False,
+        description=(
+            "If True, write each batch of results to result_filename as it is produced instead of "
+            "building the whole table in memory. Lowers peak host memory."
+        ),
+        section="output",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="track_filtered",
         default_value=False,
         description="If True, track the filtered objects in the results table.",
@@ -517,7 +537,63 @@ class SearchConfiguration:
                 logger.warning(f"Invalid value for parameter {key}: {value}")
                 return False
 
+        # Check the combinations the streaming modes cannot support.
+        for problem in self.streaming_conflicts():
+            logger.warning(problem)
+            return False
+
         return True
+
+    def streaming_conflicts(self):
+        """List the settings that conflict with the streaming modes.
+
+        Streaming psi/phi never holds the science and variance images, and
+        streaming results never holds the full result table, so features that
+        need either are rejected instead of silently skipped.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if p.get("streaming_psi_phi", False):
+            needs_pixels = {
+                "coadds": bool(p.get("coadds")),
+                "stamp_type": p.get("stamp_type") is not None,
+                "save_all_stamps": bool(p.get("save_all_stamps")),
+                "cnn_filter": bool(p.get("cnn_filter")),
+                "peak_offset_max": p.get("peak_offset_max") is not None,
+                "color_scale": p.get("color_scale") is not None,
+                "compute_ra_dec": bool(p.get("compute_ra_dec")),
+            }
+            for name, active in needs_pixels.items():
+                if active:
+                    problems.append(f"streaming_psi_phi does not support {name}={p.get(name)!r}.")
+            if p.get("encode_num_bytes", -1) not in (-1, 4):
+                problems.append("streaming_psi_phi requires float psi/phi (encode_num_bytes of -1 or 4).")
+        if p.get("streaming_results", False):
+            needs_table = {
+                "do_clustering": bool(p.get("do_clustering")),
+                "max_results": p.get("max_results", -1) != -1,
+                "coadds": bool(p.get("coadds")),
+                "stamp_type": p.get("stamp_type") is not None,
+                "save_all_stamps": bool(p.get("save_all_stamps")),
+                "cnn_filter": bool(p.get("cnn_filter")),
+                "peak_offset_max": p.get("peak_offset_max") is not None,
+                "pred_line_cluster": bool(p.get("pred_line_cluster")),
+                "compute_ra_dec": bool(p.get("compute_ra_dec")),
+                "track_filtered": bool(p.get("track_filtered")),
+            }
+            for name, active in needs_table.items():
+                if active:
+                    problems.append(f"streaming_results does not support {name}={p.get(name)!r}.")
+            if not p.get("result_filename"):
+                problems.append("streaming_results requires result_filename.")
+            elif not str(p.get("result_filename")).endswith((".parquet", ".parq")):
+                problems.append("streaming_results requires a parquet result_filename.")
+        return problems
 
     @classmethod
     def from_dict(cls, d):

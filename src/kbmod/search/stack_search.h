@@ -23,6 +23,15 @@ public:
     StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_imgs, std::vector<Image>& psf_kernels,
                 std::vector<double>& zeroed_times, int num_bytes = -1, bool allow_gpu = true);
 
+    // Streaming construction: allocate room for up to max_times images, then call
+    // append_layer() once per image (in time order) and finalize_layers() before searching.
+    // Only one image's science, variance, psi and phi are held at a time.
+    StackSearch(uint64_t max_times, uint64_t img_height, uint64_t img_width);
+    uint64_t append_layer(Image& sci, Image& var, Image& psf, bool allow_gpu = true);
+    void finalize_layers(std::vector<double>& zeroed_times);
+    bool layers_finalized() const { return psi_phi_ready; }
+    uint64_t num_layers_appended() const { return layers_appended; }
+
     // Getters
     uint64_t compute_max_results();
     unsigned int num_images() const { return num_imgs; }
@@ -76,6 +85,9 @@ protected:
 
     // Precomputed and cached search data
     bool psi_phi_preloaded;
+    bool psi_phi_ready = true;  // False while a streaming build is in progress.
+    uint64_t layers_appended = 0;
+    void assert_psi_phi_ready() const;
     PsiPhiArray psi_phi_array;
 
     // Results from the grid search.

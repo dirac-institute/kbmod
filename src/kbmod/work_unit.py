@@ -376,6 +376,19 @@ class WorkUnit:
             A Boolean array of length equal to the number of images in the
             WorkUnit. True values indicate that the image should be kept.
         """
+        if self.lazy:
+            # No pixels are loaded: filter only the shard list and the observation times.
+            if self.file_paths is None or len(mask) != len(self.file_paths):
+                raise ValueError(
+                    f"Mask length {len(mask)} does not match the number of lazily loaded images."
+                )
+            if np.all(mask):
+                return  # Nothing to do.
+            self.file_paths = [val for idx, val in enumerate(self.file_paths) if mask[idx]]
+            if self._obstimes is not None:
+                self._obstimes = [val for idx, val in enumerate(self._obstimes) if mask[idx]]
+            return
+
         if len(mask) != self.im_stack.num_times:
             raise ValueError(
                 f"Mask length {len(mask)} does not match number of images {self.im_stack.num_times}."
@@ -1003,6 +1016,26 @@ class WorkUnit:
             per_image_indices=self._per_image_indices,
             image_locations=self.org_img_meta["data_loc"],
         )
+
+    def get_lazy_image_shape(self):
+        """Read the (height, width) of the images of a lazily loaded `WorkUnit`
+        from the first shard's header, without loading any pixels.
+
+        Returns
+        -------
+        shape : `tuple`
+            The (height, width) of each image.
+        """
+        if not self.lazy or not self.file_paths:
+            raise ValueError("WorkUnit is not lazily loaded from shards.")
+        file_path = self.file_paths[0]
+        index = int(Path(file_path).name.split("_")[0])
+        with fits.open(file_path) as hdul:
+            header = hdul[f"SCI_{index}"].header
+            # Compressed image HDUs report the image size in ZNAXISn.
+            width = header["ZNAXIS1"] if "ZNAXIS1" in header else header["NAXIS1"]
+            height = header["ZNAXIS2"] if "ZNAXIS2" in header else header["NAXIS2"]
+        return int(height), int(width)
 
     def load_images(self):
         """Function for loading in `ImageStackPy` data when `WorkUnit`
