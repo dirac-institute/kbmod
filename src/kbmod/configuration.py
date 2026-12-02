@@ -1,5 +1,6 @@
 import copy
 import math
+import re
 from pathlib import Path
 
 from astropy.io import fits
@@ -9,6 +10,22 @@ from yaml import dump, safe_load
 from kbmod.search import Logging
 
 logger = Logging.getLogger(__name__)
+
+# The columns a search can produce when streaming_results is allowed.
+STREAMED_RESULT_COLUMNS = (
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "likelihood",
+    "flux",
+    "obs_count",
+    "obs_valid",
+    "obs_invalid_reason",
+    "psi_curve",
+    "phi_curve",
+    "uuid",
+)
 
 
 class _ParamInfo:
@@ -589,6 +606,19 @@ class SearchConfiguration:
         for name, active in needs_table.items():
             if active:
                 problems.append(f"streaming_results does not support {name}={p.get(name)!r}.")
+        # Columns matching separate_col_files would go to their own files, which the
+        # streamed writer does not produce.
+        for pattern in p.get("separate_col_files") or []:
+            try:
+                matched = [col for col in STREAMED_RESULT_COLUMNS if re.fullmatch(pattern, col)]
+            except re.error:
+                problems.append(f"streaming_results cannot interpret separate_col_files pattern {pattern!r}.")
+                continue
+            if matched:
+                problems.append(
+                    f"streaming_results does not support separate_col_files pattern {pattern!r} "
+                    f"(it matches {matched})."
+                )
         if not p.get("result_filename"):
             problems.append("streaming_results requires result_filename.")
         elif not str(p.get("result_filename")).endswith((".parquet", ".parq")):
