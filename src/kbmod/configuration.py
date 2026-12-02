@@ -251,8 +251,10 @@ _SUPPORTED_PARAMS = [
             "extract psi/phi curves on the GPU. The host never holds the psi/phi array, and "
             "each science and variance image is freed as soon as its psi/phi are uploaded, "
             "which lowers peak host memory. The input image stack is emptied in place, so "
-            "features that need pixels after the search (coadds, stamps) are not available. "
-            "Requires a GPU search."
+            "features that need pixels after the search (coadds, stamps) are not available: "
+            "stamp_type must be set to None (its default, 'sum', requests a stamp) and coadds "
+            "must be empty. The same image stack or WorkUnit cannot be searched a second time; "
+            "reload it first. Requires a GPU search."
         ),
         section="core",
         validate_func=lambda x: isinstance(x, bool),

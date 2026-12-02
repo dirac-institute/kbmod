@@ -119,6 +119,14 @@ class TestGpuResidentSearch(unittest.TestCase):
             self.assertEqual(work.im_stack.num_times, 13)
             self.assertEqual(len(work.im_stack.times), 13)
 
+    def test_second_search_on_released_stack_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            _, work = self._run(tmp_dir, "first", gpu_resident_psi_phi=True)
+            for flags in ({"gpu_resident_psi_phi": True}, {}):
+                work.config = _make_config(Path(tmp_dir) / "second.parquet", **flags)
+                with self.assertRaisesRegex(ValueError, "released"):
+                    SearchRunner().run_search_from_work_unit(work)
+
     def test_pixel_features_are_refused(self):
         work = _make_fake_data().get_work_unit()
         work.config = _make_config(None, gpu_resident_psi_phi=True, coadds=["mean"])
@@ -136,7 +144,14 @@ class TestGpuResidentSearch(unittest.TestCase):
 
     def test_curves_and_validity_match_host(self):
         """GPU-side extraction is bit-identical to the host functions, including
-        trajectories that leave the image and positions that fall on pixel boundaries."""
+        trajectories that leave the image and positions that fall on pixel boundaries.
+
+        The kernel computes ``x + time * vx`` without a fused multiply-add, to match a
+        host build that does not fuse. If the host library is built so that the compiler
+        fuses that expression (for example arm64, or x86-64 with ``-march=native``), the
+        two paths can differ by one pixel for positions on a half-pixel boundary and this
+        equality test can fail. That would not indicate a fault in the search itself.
+        """
         stack, host, device = self._build_pair()
         self.assertTrue(device.gpu_resident)
         self.assertFalse(host.gpu_resident)
