@@ -7,13 +7,14 @@ the same result file as the default path.
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 import kbmod.search as kb
 from kbmod.configuration import SearchConfiguration
 from kbmod.fake_data.fake_data_creator import FakeDataSet, create_fake_times
-from kbmod.results import Results
+from kbmod.results import Results, ResultsStreamWriter
 from kbmod.run_search import SearchRunner
 from kbmod.search import Trajectory
 from kbmod.work_unit import WorkUnit
@@ -91,9 +92,36 @@ class TestStreamingResults(unittest.TestCase):
             x, y = np.ascontiguousarray(a[col]), np.ascontiguousarray(b[col])
             self.assertEqual(x.dtype, y.dtype, col)
             self.assertEqual(x.tobytes(), y.tobytes(), f"column {col} differs")
+        for col in a.colnames:
+            self.assertIs(type(a.table[col]), type(b.table[col]), f"column class of {col} differs")
+            self.assertEqual(a.table[col].shape, b.table[col].shape, col)
+            self.assertEqual(a.table[col].dtype, b.table[col].dtype, col)
+            np.testing.assert_array_equal(np.ma.getmaskarray(a.table[col]), np.ma.getmaskarray(b.table[col]))
         for key in ("image_selection", "num_img", "dims", "dropped_columns", "separate_col_files"):
             self.assertEqual(a.table.meta.get(key), b.table.meta.get(key), key)
         self.assertEqual(np.asarray(a.mjd_mid).tolist(), np.asarray(b.mjd_mid).tolist())
+
+    def _footer(self, name):
+        """The Astropy table description stored in a result file (column types and classes)."""
+        import pyarrow.parquet as pq
+        from astropy.table import meta as astropy_meta
+
+        raw = pq.read_metadata(self.dir / f"{name}.parquet").metadata[b"table_meta_yaml"].decode("utf-8")
+        header = astropy_meta.get_header_from_yaml(raw.splitlines())
+        return header["datatype"], header["meta"].get("__serialized_columns__")
+
+    def _run_batched(self, name, batch_size, **flags):
+        """Run with a small batch size, so that the result is built from several batches."""
+        out = self.dir / f"{name}.parquet"
+        work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
+        work.config = _make_config(out, **flags)
+        runner = SearchRunner()
+        original = runner.load_and_filter_results
+        runner.load_and_filter_results = lambda search, config, **kw: original(
+            search, config, batch_size=batch_size, **kw
+        )
+        returned = runner.run_search_from_work_unit(work)
+        return Results.read_table(out), returned
 
     def test_modes_match_default(self):
         stock, _ = self._run("stock")
@@ -165,6 +193,100 @@ class TestStreamingResults(unittest.TestCase):
         self.assertEqual(len(streamed), 0)
         self.assertEqual(returned.table.meta["streamed_rows"], 0)
         self.assertEqual(stock.table.meta["image_selection"], streamed.table.meta["image_selection"])
+
+    def test_file_records_the_same_column_classes(self):
+        """The file must describe its columns as the in-memory path does (masked per-observation
+        columns), for one batch and for several."""
+        stock, _ = self._run("cls_stock")
+        size = max(1, len(stock) // 4)
+        self._run_batched("cls_stock_b", size)
+        self._run("cls_stream", streaming_results=True)
+        streamed, _ = self._run_batched("cls_stream_b", size, streaming_results=True, chunked_near_dup=True)
+        datatype, serialized = self._footer("cls_stock")
+        self.assertIsNotNone(serialized)
+        self.assertIn("psi_curve", serialized)
+        for name in ("cls_stock_b", "cls_stream", "cls_stream_b"):
+            self.assertEqual(self._footer(name), (datatype, serialized), name)
+        self._assert_same_tables(stock, streamed)
+        self.assertTrue(hasattr(streamed.table["psi_curve"], "mask"))
+        self.assertFalse(np.ma.getmaskarray(streamed.table["obs_valid"]).any())
+
+    def test_all_rows_filtered_out(self):
+        """Candidates reach the batch filter but none survive: the empty output must have the
+        filtered columns, as it does without streaming."""
+
+        def reject_all(clipper, result_data):
+            result_data.table["likelihood"] = np.zeros(len(result_data), dtype=np.float32)
+
+        with mock.patch("kbmod.run_search.apply_clipped_sigma_g", reject_all):
+            stock, _ = self._run_batched("none_stock", 50)
+            streamed, returned = self._run_batched("none_stream", 50, streaming_results=True)
+        self.assertEqual(len(stock), 0)
+        self.assertEqual(len(streamed), 0)
+        self.assertIn("psi_curve", stock.colnames)
+        self.assertEqual(returned.table.meta["streamed_rows"], 0)
+        self.assertEqual(stock.colnames, streamed.colnames)
+        for col in stock.colnames:
+            self.assertIs(type(stock.table[col]), type(streamed.table[col]), col)
+            self.assertEqual(stock.table[col].dtype, streamed.table[col].dtype, col)
+            self.assertEqual(stock.table[col].shape, streamed.table[col].shape, col)
+        self.assertEqual(self._footer("none_stock"), self._footer("none_stream"))
+        self.assertEqual(sorted(p.name for p in self.dir.glob("none_stream*")), ["none_stream.parquet"])
+
+    def test_result_view_blocks_changes(self):
+        """The result buffer cannot be changed while a view of it is alive."""
+        img = np.ones((8, 8), dtype=np.float32)
+        search = kb.StackSearch([img], [img], [np.ones((1, 1), dtype=np.float32)], [0.0], -1, False)
+        trjs = [Trajectory(x=i, y=i, vx=0.0, vy=0.0, flux=1.0, lh=5.0 - i, obs_count=1) for i in range(4)]
+        search.set_results(trjs)
+        view = search.get_results_view()
+        xs = view["x"]
+        for change in (lambda: search.set_results(trjs * 50), search.clear_results, lambda: search.search_all(trjs, False)):
+            with self.assertRaises(RuntimeError):
+                change()
+        self.assertEqual(xs.tolist(), [0, 1, 2, 3])
+        del view
+        with self.assertRaises(RuntimeError):
+            search.clear_results()  # A column sliced from the view still counts.
+        self.assertEqual(xs.tolist(), [0, 1, 2, 3])
+        del xs
+        search.set_results(trjs * 50)
+        self.assertEqual(search.get_number_total_results(), 200)
+        second = search.get_results_view()
+        del search  # The view keeps the search object alive.
+        self.assertEqual(len(second), 200)
+
+    def test_original_do_core_search_signature_still_works(self):
+        """A runner subclass written against the three-argument do_core_search keeps working."""
+        calls = []
+
+        class OldStyleRunner(SearchRunner):
+            def do_core_search(self, config, stack, trj_generator):
+                calls.append(1)
+                return super().do_core_search(config, stack, trj_generator)
+
+        stock, _ = self._run("old_stock")
+        out = self.dir / "old_runner.parquet"
+        work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
+        work.config = _make_config(out)
+        OldStyleRunner().run_search_from_work_unit(work)
+        self.assertEqual(calls, [1])
+        self._assert_same_tables(stock, Results.read_table(out))
+
+    def test_separate_col_files_are_refused(self):
+        out = self.dir / "sep.parquet"
+        self.assertTrue(_make_config(out, streaming_results=True, separate_col_files=["all_stamps"]).validate())
+        for patterns in (["psi_curve"], ["all_stamps", ".*_curve"], ["obs_valid"], ["("]):
+            self.assertFalse(_make_config(out, streaming_results=True, separate_col_files=patterns).validate(), patterns)
+            self.assertTrue(_make_config(out, separate_col_files=patterns[:1] if patterns != ["("] else []).validate())
+        # The writer also refuses, in case a column appears that the configuration check does not know.
+        writer = ResultsStreamWriter(out, separate_col_files=["extra"])
+        batch = Results.from_trajectories([Trajectory(x=1, y=2, vx=0.0, vy=0.0, flux=1.0, lh=5.0, obs_count=3)])
+        batch.table["extra"] = [1.0]
+        with self.assertRaises(ValueError):
+            writer.write(batch)
+        writer.abort()
+        self.assertFalse(out.exists())
 
     def test_conflicting_settings_are_rejected(self):
         out = self.dir / "c.parquet"

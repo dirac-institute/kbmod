@@ -528,7 +528,11 @@ class SearchRunner:
         Returns
         -------
         keep : `Results`
-            The results.
+            The results. With ``streaming_results`` the rows are written to
+            ``result_filename`` as they are produced and are not held in memory:
+            the returned table is then empty (``len(keep) == 0``) even for a
+            successful search, and ``keep.table.meta["streamed_rows"]`` gives the
+            number of rows on disk.
         """
         self.apply_config(config)
         if self.debug:
@@ -594,9 +598,14 @@ class SearchRunner:
                 mjd_utc_mid=np.asarray(stack.times),
                 table_meta={"image_selection": image_selection},
                 drop_columns=config["drop_columns"],
+                separate_col_files=config["separate_col_files"],
             )
         try:
-            keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
+            if result_writer is not None:
+                keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
+            else:
+                # Subclasses may override do_core_search with its original signature.
+                keep = self.do_core_search(config, stack, trj_generator)
         except:
             if result_writer is not None:
                 result_writer.abort()

@@ -1305,6 +1305,9 @@ class ResultsStreamWriter:
         Entries to set directly in each batch's table meta data.
     drop_columns : `list` of `str`, optional
         Columns to leave out of the output.
+    separate_col_files : `list` of `str`, optional
+        The ``separate_col_files`` setting. Streaming writes a single file, so a
+        pattern that matches a column of a batch raises a ValueError.
     overwrite : `bool`
         Overwrite an existing file. [default: True]
     """
@@ -1317,6 +1320,7 @@ class ResultsStreamWriter:
         mjd_utc_mid=None,
         table_meta=None,
         drop_columns=None,
+        separate_col_files=None,
         overwrite=True,
     ):
         self.filepath = Path(filename)
@@ -1329,12 +1333,31 @@ class ResultsStreamWriter:
         self.mjd_utc_mid = mjd_utc_mid
         self.table_meta = {} if table_meta is None else table_meta
         self.drop_columns = [] if drop_columns is None else list(drop_columns)
+        self.separate_col_files = [] if separate_col_files is None else list(separate_col_files)
+        self._empty_template = None
         self.num_rows = 0
         self.num_batches = 0
         self._partial = self.filepath.with_name(self.filepath.name + f".partial.{os.getpid()}")
         self._writer = None
         self._schema = None
         self._closed = False
+
+    def _as_extended(self, results):
+        """Give a batch the column types it would have after ``Results.extend``.
+
+        The in-memory path stacks every batch onto an empty `Results`, and that
+        stack turns the columns the empty table lacks (the per-observation ones)
+        into masked columns. The file records the column types, so do the same
+        stack here.
+        """
+        for pattern in self.separate_col_files:
+            matched = [col for col in results.colnames if re.fullmatch(pattern, col)]
+            if matched:
+                raise ValueError(
+                    f"Streaming results cannot write separate column files; pattern {pattern!r} matches {matched}."
+                )
+        results.table = vstack([Results().table, results.table])
+        return results
 
     def _write_single(self, results, path):
         """Write one Results object with the standard writer and meta data."""
@@ -1360,10 +1383,14 @@ class ResultsStreamWriter:
         if self._closed:
             raise ValueError("ResultsStreamWriter is closed.")
         if len(results) == 0:
+            # Keep the first empty batch: if every batch ends up empty, the output must
+            # still have the columns and types of a filtered batch.
+            if self._empty_template is None:
+                self._empty_template = results
             return
         with tempfile.TemporaryDirectory() as tmp_dir:
             batch_path = Path(tmp_dir) / "batch.parquet"
-            self._write_single(results, batch_path)
+            self._write_single(self._as_extended(results), batch_path)
             arrow_table = pq.read_table(batch_path)
         if self._writer is None:
             self._schema = arrow_table.schema
@@ -1377,8 +1404,11 @@ class ResultsStreamWriter:
         self.num_batches += 1
 
     def close(self, empty_results=None):
-        """Finish the file. If no rows were written, ``empty_results`` is written
-        through the standard path so that an empty table is still produced."""
+        """Finish the file.
+
+        If no rows were written an empty table is still produced: with the columns
+        of a filtered batch when batches were seen but every row was filtered out,
+        and otherwise ``empty_results`` as it is (no candidates at all)."""
         if self._closed:
             return
         self._closed = True
@@ -1386,9 +1416,17 @@ class ResultsStreamWriter:
             self._writer.close()
             os.replace(self._partial, self.filepath)
         else:
-            if empty_results is None:
+            if self._empty_template is not None:
+                empty_results = self._as_extended(self._empty_template)
+            elif empty_results is None:
                 empty_results = Results()
-            self._write_single(empty_results, self.filepath)
+            # Write beside the output and rename, so a partial file never has the final name.
+            partial = self.filepath.with_name(f"{self.filepath.stem}.partial.{os.getpid()}{self.filepath.suffix}")
+            try:
+                self._write_single(empty_results, partial)
+                os.replace(partial, self.filepath)
+            finally:
+                partial.unlink(missing_ok=True)
         logger.info(f"Streamed {self.num_rows} results in {self.num_batches} batches to {self.filepath}")
 
     def abort(self):
