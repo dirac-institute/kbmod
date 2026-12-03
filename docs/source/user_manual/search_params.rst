@@ -49,6 +49,13 @@ Configuration Parameters
 |                        |                             | mapping filter names to a magnitude    |
 |                        |                             | color scaling factor.                  |
 +------------------------+-----------------------------+----------------------------------------+
+| ``chunked_near_dup``   | False                       | If True, run the near-duplicate        |
+|                        |                             | prefilter (``near_dup_thresh``) on     |
+|                        |                             | columns of the raw results, one block  |
+|                        |                             | of starting pixels at a time. Gives    |
+|                        |                             | the same rows in the same order with   |
+|                        |                             | lower peak host memory.                |
++------------------------+-----------------------------+----------------------------------------+
 | ``clip_negative``      | False                       | An option used with sigmaG filtering,  |
 |                        |                             | remove all negative values prior to    |
 |                        |                             | computing the percentiles.             |
@@ -97,6 +104,18 @@ Configuration Parameters
 | ``gpu_filter``         | False                       | Perform the filtering on the GPU. Only |
 |                        |                             | ``filter_type=clipped_sigmaG``         |
 |                        |                             | filtering is supported on GPU.         |
++------------------------+-----------------------------+----------------------------------------+
+|``gpu_resident_psi_phi``| False                       | If True, build the psi and phi images  |
+|                        |                             | on the GPU one image at a time and     |
+|                        |                             | keep them only there, which lowers     |
+|                        |                             | peak host memory. The results are      |
+|                        |                             | unchanged. Each input image is freed   |
+|                        |                             | once it is uploaded, so the image      |
+|                        |                             | stack is left empty (also if the       |
+|                        |                             | search later fails) and must be        |
+|                        |                             | reloaded before another search.        |
+|                        |                             | Requires a GPU search,                 |
+|                        |                             | ``stamp_type: null`` and no coadds.    |
 +------------------------+-----------------------------+----------------------------------------+
 | ``generator_config``   | None                        | The configuration dictionary for the   |
 |                        |                             | trajectory generator that will create  |
@@ -181,6 +200,20 @@ Configuration Parameters
 |                        |                             | * ``mean`` - Per pixel mean            |
 |                        |                             | * ``weighted`` - Per pixel mean        |
 |                        |                             | weighted by 1.0 / variance.            |
++------------------------+-----------------------------+----------------------------------------+
+| ``streaming_results``  | False                       | If True, write each batch of results   |
+|                        |                             | to ``result_filename`` as it is        |
+|                        |                             | produced instead of building the whole |
+|                        |                             | table in memory. Requires              |
+|                        |                             | ``do_clustering: false``,              |
+|                        |                             | ``max_results: -1``, ``stamp_type:     |
+|                        |                             | null`` and ``compute_ra_dec: false``   |
+|                        |                             | (all four differ from the defaults),   |
+|                        |                             | no coadds or stamp filters, and a      |
+|                        |                             | parquet ``result_filename``. The       |
+|                        |                             | search then returns an empty table,    |
+|                        |                             | with the row count on disk in its      |
+|                        |                             | ``streamed_rows`` meta data.           |
 +------------------------+-----------------------------+----------------------------------------+
 | ``track_filtered``     | False                       | A Boolean indicating whether to track  |
 |                        |                             | the filtered trajectories. Warning     |

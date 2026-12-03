@@ -1,5 +1,6 @@
 import copy
 import math
+import re
 from pathlib import Path
 
 from astropy.io import fits
@@ -9,6 +10,22 @@ from yaml import dump, safe_load
 from kbmod.search import Logging
 
 logger = Logging.getLogger(__name__)
+
+# The columns a search can produce when streaming_results is allowed.
+STREAMED_RESULT_COLUMNS = (
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "likelihood",
+    "flux",
+    "obs_count",
+    "obs_valid",
+    "obs_invalid_reason",
+    "psi_curve",
+    "phi_curve",
+    "uuid",
+)
 
 
 class _ParamInfo:
@@ -227,6 +244,22 @@ _SUPPORTED_PARAMS = [
         validate_func=lambda x: isinstance(x, bool),
     ),
     _ParamInfo(
+        name="gpu_resident_psi_phi",
+        default_value=False,
+        description=(
+            "If True, build the psi/phi array directly on the GPU, one image at a time, and "
+            "extract psi/phi curves on the GPU. The host never holds the psi/phi array, and "
+            "each science and variance image is freed as soon as its psi/phi are uploaded, "
+            "which lowers peak host memory. The input image stack is emptied in place, so "
+            "features that need pixels after the search (coadds, stamps) are not available: "
+            "stamp_type must be set to None (its default, 'sum', requests a stamp) and coadds "
+            "must be empty. The same image stack or WorkUnit cannot be searched a second time, "
+            "including after a search that failed part way; reload it first. Requires a GPU search."
+        ),
+        section="core",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="lh_level",
         default_value=10.0,
         description="The log-likelihood level above which results are kept.",
@@ -368,6 +401,31 @@ _SUPPORTED_PARAMS = [
             " is applied."
         ),
         section="other",
+    ),
+    _ParamInfo(
+        name="chunked_near_dup",
+        default_value=False,
+        description=(
+            "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
+            "results, one block of starting pixels at a time, instead of on a list of every "
+            "result. Gives the same rows in the same order with lower peak host memory."
+        ),
+        section="filtering",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
+        name="streaming_results",
+        default_value=False,
+        description=(
+            "If True, write each batch of results to result_filename as it is produced instead of "
+            "building the whole table in memory. Lowers peak host memory. The steps that need the "
+            "whole table are not available, and four of them are on by default, so this also "
+            "requires do_clustering=False, max_results=-1, stamp_type=None and compute_ra_dec=False "
+            "(as well as no coadds, cnn_filter, peak_offset_max, pred_line_cluster or track_filtered, "
+            "a parquet result_filename, and no separate_col_files pattern that matches a result column)."
+        ),
+        section="output",
+        validate_func=lambda x: isinstance(x, bool),
     ),
     _ParamInfo(
         name="track_filtered",
@@ -517,7 +575,98 @@ class SearchConfiguration:
                 logger.warning(f"Invalid value for parameter {key}: {value}")
                 return False
 
+        # Check the combinations the GPU-resident mode cannot support.
+        # Report every conflict, not only the first.
+        problems = self.gpu_resident_conflicts() + self.streaming_results_conflicts()
+        for problem in problems:
+            logger.warning(problem)
+        if problems:
+            return False
+
         return True
+
+    def streaming_results_conflicts(self):
+        """List the settings that conflict with ``streaming_results``.
+
+        The mode never holds the full result table, so every step that works
+        on the whole table after the search is rejected instead of skipped.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if not p.get("streaming_results", False):
+            return problems
+        needs_table = {
+            "do_clustering": bool(p.get("do_clustering")),
+            "max_results": p.get("max_results", -1) > -1,  # The runner treats <= -1 as no limit.
+            "coadds": bool(p.get("coadds")),
+            "stamp_type": p.get("stamp_type") is not None,
+            "save_all_stamps": bool(p.get("save_all_stamps")),
+            "cnn_filter": bool(p.get("cnn_filter")),
+            "peak_offset_max": p.get("peak_offset_max") is not None,
+            "pred_line_cluster": bool(p.get("pred_line_cluster")),
+            "compute_ra_dec": bool(p.get("compute_ra_dec")),
+            "track_filtered": bool(p.get("track_filtered")),
+        }
+        for name, active in needs_table.items():
+            if active:
+                problems.append(f"streaming_results does not support {name}={p.get(name)!r}.")
+        # Columns matching separate_col_files would go to their own files, which the
+        # streamed writer does not produce.
+        for pattern in p.get("separate_col_files") or []:
+            try:
+                matched = [col for col in STREAMED_RESULT_COLUMNS if re.fullmatch(pattern, col)]
+            except re.error:
+                problems.append(f"streaming_results cannot interpret separate_col_files pattern {pattern!r}.")
+                continue
+            if matched:
+                problems.append(
+                    f"streaming_results does not support separate_col_files pattern {pattern!r} "
+                    f"(it matches {matched})."
+                )
+        if not p.get("result_filename"):
+            problems.append("streaming_results requires result_filename.")
+        elif not str(p.get("result_filename")).endswith((".parquet", ".parq")):
+            problems.append("streaming_results requires a parquet result_filename.")
+        return problems
+
+    def gpu_resident_conflicts(self):
+        """List the settings that conflict with ``gpu_resident_psi_phi``.
+
+        The mode needs a GPU search with float psi/phi, and it frees the input
+        images as it goes, so anything that needs pixels after the search is
+        rejected instead of failing later.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if not p.get("gpu_resident_psi_phi", False):
+            return problems
+        if p.get("cpu_only", False):
+            problems.append("gpu_resident_psi_phi requires a GPU search (cpu_only=False).")
+        if p.get("encode_num_bytes", -1) not in (-1, 4):
+            problems.append("gpu_resident_psi_phi requires float psi/phi (encode_num_bytes of -1 or 4).")
+        needs_pixels = {
+            "coadds": bool(p.get("coadds")),
+            "stamp_type": p.get("stamp_type") is not None,
+            "save_all_stamps": bool(p.get("save_all_stamps")),
+            "cnn_filter": bool(p.get("cnn_filter")),
+            "peak_offset_max": p.get("peak_offset_max") is not None,
+        }
+        for name, active in needs_pixels.items():
+            if active:
+                problems.append(
+                    f"gpu_resident_psi_phi frees the images, so it does not support {name}={p.get(name)!r}."
+                )
+        return problems
 
     @classmethod
     def from_dict(cls, d):
