@@ -105,6 +105,18 @@ Configuration Parameters
 |                        |                             | ``filter_type=clipped_sigmaG``         |
 |                        |                             | filtering is supported on GPU.         |
 +------------------------+-----------------------------+----------------------------------------+
+|``gpu_resident_psi_phi``| False                       | If True, build the psi and phi images  |
+|                        |                             | on the GPU one image at a time and     |
+|                        |                             | keep them only there, which lowers     |
+|                        |                             | peak host memory. The results are      |
+|                        |                             | unchanged. Each input image is freed   |
+|                        |                             | once it is uploaded, so the image      |
+|                        |                             | stack is left empty (also if the       |
+|                        |                             | search later fails) and must be        |
+|                        |                             | reloaded before another search.        |
+|                        |                             | Requires a GPU search,                 |
+|                        |                             | ``stamp_type: null`` and no coadds.    |
++------------------------+-----------------------------+----------------------------------------+
 | ``generator_config``   | None                        | The configuration dictionary for the   |
 |                        |                             | trajectory generator that will create  |
 |                        |                             | the search candidates.                 |

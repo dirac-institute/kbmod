@@ -1350,6 +1350,11 @@ class ResultsStreamWriter:
         self._partial = self.filepath.with_name(self.filepath.name + ".partial")
         batch_dir = self.filepath.parent if temp_dir is None else Path(temp_dir)
         self._batch_path = batch_dir / f"{self.filepath.stem}.partial-batch{self.filepath.suffix}"
+        # An empty result file is written whole under this name and renamed. It stays beside the
+        # output, because a rename cannot cross filesystems and temp_dir may be on another one.
+        self._empty_path = self.filepath.with_name(
+            f"{self.filepath.stem}.partial-empty{self.filepath.suffix}"
+        )
         # Remove anything an earlier, killed run of the same output left behind.
         self._remove_temporaries()
         self._writer = None
@@ -1359,6 +1364,7 @@ class ResultsStreamWriter:
     def _remove_temporaries(self):
         self._partial.unlink(missing_ok=True)
         self._batch_path.unlink(missing_ok=True)
+        self._empty_path.unlink(missing_ok=True)
 
     def _as_extended(self, results):
         """Give a batch the column types it would have after ``Results.extend``.
@@ -1441,8 +1447,8 @@ class ResultsStreamWriter:
                 elif empty_results is None:
                     empty_results = Results()
                 # Write under a temporary name and rename, so a partial file never has the final name.
-                self._write_single(empty_results, self._batch_path)
-                os.replace(self._batch_path, self.filepath)
+                self._write_single(empty_results, self._empty_path)
+                os.replace(self._empty_path, self.filepath)
         finally:
             # After a rename these are already gone; after a failure this drops what was written.
             self._remove_temporaries()
