@@ -30,8 +30,10 @@ public:
     // once per image (in time order) and then finalize_layers() before searching. The host
     // never holds the psi/phi array; curves and validity are extracted on the GPU.
     StackSearch(uint64_t num_times, uint64_t img_height, uint64_t img_width);
-    // The images must be float32 (they are large, so no silent copy is made). The PSF kernel is
-    // small and is converted if needed, as it is by the constructor that takes every image.
+    // The images must be float32: a different type is rejected rather than converted. The call
+    // still copies each image once on its way in from numpy, and that copy is freed when the
+    // call returns. The PSF kernel is small and is converted if needed, as it is by the
+    // constructor that takes every image.
     uint64_t append_layer(Image& sci, Image& var, Image& psf);
     std::shared_ptr<std::atomic<int>> get_result_view_counter() { return result_views; }
     void finalize_layers(std::vector<double>& zeroed_times);
