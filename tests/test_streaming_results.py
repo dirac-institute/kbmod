@@ -350,6 +350,21 @@ class TestStreamingResults(unittest.TestCase):
         self.assertEqual(seen, [other])
         self.assertEqual(list(other.iterdir()), [])
 
+        # An empty file is renamed into place, so it is written beside the output and
+        # never in temp_dir, which may be on another filesystem.
+        seen = []
+        writer = ResultsStreamWriter(self.dir / "redirect_empty.parquet", temp_dir=other)
+        original_empty = writer._write_single
+        writer._write_single = lambda results, path: (
+            seen.append(Path(path).parent),
+            original_empty(results, path),
+        )
+        writer.close()
+        self.assertEqual(seen, [self.dir])
+        self.assertEqual(len(Results.read_table(self.dir / "redirect_empty.parquet")), 0)
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertEqual(list(self.dir.glob("*.partial*")), [])
+
     def test_failure_after_the_search_drops_the_partial_file(self):
         """A failure while finishing the file must not leave a partial file behind."""
         out = self.dir / "fail_close.parquet"
