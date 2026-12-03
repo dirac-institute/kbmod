@@ -16,6 +16,14 @@ static const auto DOC_StackSearch = R"doc(
       The width of each image in pixels.
   zeroed_times : `list`
       The times shift so the first time is at 0.0.
+  gpu_resident : `bool`
+      True if the object was created for a GPU-resident build, in which the psi and
+      phi images are kept only on the GPU.
+  layers_finalized : `bool`
+      True once the psi and phi images are complete and the object can be searched.
+      Always True for an object built from lists of images.
+  num_layers_appended : `int`
+      The number of images added so far with ``append_layer()``.
 
   Parameters
   ----------
@@ -36,6 +44,58 @@ static const auto DOC_StackSearch = R"doc(
       Use the GPU to build the psi and phi images when one is available.
       This controls preparation only; a `False` value does not prevent
       later searches from running on the GPU. The default is `True`.
+
+  Notes
+  -----
+  A second constructor, ``StackSearch(num_times, height, width)``, starts a
+  GPU-resident build: the psi and phi images are computed and kept only on the GPU,
+  so the host never holds them. Add each image in time order with ``append_layer()``
+  and then call ``finalize_layers()`` before searching. This requires a GPU and
+  ``num_times`` of at most ``kbmod.search.MAX_NUM_IMAGES``.
+  )doc";
+
+static const auto DOC_StackSearch_append_layer = R"doc(
+  Add the next image to a GPU-resident build. The psi and phi images for this time
+  are computed on the GPU and stored there. The inputs are not kept, so the caller
+  can free them after the call returns.
+
+  Parameters
+  ----------
+  sci : `numpy.ndarray`
+      The science image as a float32 array of shape (height, width). An array of
+      another type is rejected instead of being converted.
+  var : `numpy.ndarray`
+      The variance image as a float32 array of shape (height, width). An array of
+      another type is rejected instead of being converted.
+  psf : `numpy.ndarray`
+      The PSF kernel. Converted to float32 if needed.
+
+  Returns
+  -------
+  num_layers : `int`
+      The number of images added so far, including this one.
+
+  Raises
+  ------
+  Raises a ``RuntimeError`` if the layers are already finalized (which is always the
+  case for an object built from lists of images), if all ``num_times`` images have
+  been added, or if an image does not have the expected shape.
+  )doc";
+
+static const auto DOC_StackSearch_finalize_layers = R"doc(
+  Finish a GPU-resident build by setting the image times. The object can be
+  searched after this call.
+
+  Parameters
+  ----------
+  zeroed_times : `list`
+      A list of floating point times starting at zero, one per image added.
+
+  Raises
+  ------
+  Raises a ``RuntimeError`` if the layers are already finalized (which is always the
+  case for an object built from lists of images), if fewer than ``num_times`` images
+  have been added, or if the number of times is not ``num_times``.
   )doc";
 
 static const auto DOC_StackSearch_search = R"doc(
