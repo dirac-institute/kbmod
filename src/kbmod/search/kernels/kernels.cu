@@ -349,10 +349,10 @@ __global__ void gatherPsiPhiCurves(PsiPhiArrayMeta psi_phi_meta, void *psi_phi_v
     const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= num_trajectories * num_times) return;
     const uint64_t trj_idx = idx / num_times;
-    const uint64_t t = idx % num_times;
+    const uint64_t time_idx = idx % num_times;
 
     const Trajectory trj = trajectories[trj_idx];
-    const double time = image_times[t];
+    const double time = image_times[time_idx];
     const float x_pos = static_cast<float>(
             __dadd_rn(__dadd_rn(static_cast<double>(trj.x), __dmul_rn(time, static_cast<double>(trj.vx))),
                       static_cast<double>(0.5f)));
@@ -369,7 +369,7 @@ __global__ void gatherPsiPhiCurves(PsiPhiArrayMeta psi_phi_meta, void *psi_phi_v
         (static_cast<uint64_t>(y) >= psi_phi_meta.height)) {
         reason = InvalidPixelReason::INVALID_BOUNDS;
     } else {
-        PsiPhi vals = read_encoded_psi_phi(psi_phi_meta, psi_phi_vect, t, y, x);
+        PsiPhi vals = read_encoded_psi_phi(psi_phi_meta, psi_phi_vect, time_idx, y, x);
         const bool psi_valid = device_pixel_valid(vals.psi);
         const bool phi_valid = device_pixel_valid(vals.phi);
         if (psi_valid) psi = vals.psi;
@@ -379,10 +379,10 @@ __global__ void gatherPsiPhiCurves(PsiPhiArrayMeta psi_phi_meta, void *psi_phi_v
 
     // Curves are stored as all psi values followed by all phi values for each trajectory.
     if (curves != nullptr) {
-        curves[trj_idx * 2 * num_times + t] = psi;
-        curves[trj_idx * 2 * num_times + num_times + t] = phi;
+        curves[trj_idx * 2 * num_times + time_idx] = psi;
+        curves[trj_idx * 2 * num_times + num_times + time_idx] = phi;
     }
-    if (validity != nullptr) validity[trj_idx * num_times + t] = reason;
+    if (validity != nullptr) validity[trj_idx * num_times + time_idx] = reason;
 }
 
 /*

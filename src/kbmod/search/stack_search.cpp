@@ -497,8 +497,10 @@ static void stack_search_bindings(py::module& m) {
             .def(py::init<uint64_t, uint64_t, uint64_t>(), py::arg("num_times"), py::arg("height"),
                  py::arg("width"))
             .def("append_layer", &ks::append_layer, py::arg("sci").noconvert(true),
-                 py::arg("var").noconvert(true), py::arg("psf"))
-            .def("finalize_layers", &ks::finalize_layers, py::arg("zeroed_times"))
+                 py::arg("var").noconvert(true), py::arg("psf"),
+                 pydocs::DOC_StackSearch_append_layer)
+            .def("finalize_layers", &ks::finalize_layers, py::arg("zeroed_times"),
+                 pydocs::DOC_StackSearch_finalize_layers)
             .def_property_readonly("gpu_resident", &ks::gpu_resident)
             .def_property_readonly("layers_finalized", &ks::layers_finalized)
             .def_property_readonly("num_layers_appended", &ks::num_layers_appended)
