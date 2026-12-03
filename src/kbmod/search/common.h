@@ -170,6 +170,9 @@ struct SearchParameters {
 static void trajectory_bindings(py::module &m) {
     using tj = Trajectory;
 
+    // Register the struct layout so result buffers can be viewed as a numpy structured array.
+    PYBIND11_NUMPY_DTYPE(Trajectory, vx, vy, lh, flux, x, y, obs_count);
+
     py::class_<tj>(m, "Trajectory", pydocs::DOC_Trajectory)
             .def(py::init(&tj::make_trajectory), py::arg("x") = 0, py::arg("y") = 0, py::arg("vx") = 0.0f,
                  py::arg("vy") = 0.0f, py::arg("flux") = 0.0f, py::arg("lh") = 0.0f, py::arg("obs_count") = 0)

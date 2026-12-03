@@ -322,8 +322,17 @@ Trajectory StackSearch::search_linear_trajectory(int x, int y, float vx, float v
     return result;
 }
 
+void StackSearch::assert_no_result_views() const {
+    if (result_views->load() > 0) {
+        throw std::runtime_error(
+                "The results cannot be changed while an array from get_results_view() is alive. "
+                "Delete the view (and anything sliced from it) first.");
+    }
+}
+
 void StackSearch::search_all(std::vector<Trajectory>& search_list, bool on_gpu) {
     assert_psi_phi_ready();
+    assert_no_result_views();
     if (psi_phi_array.is_device_only() && !on_gpu) {
         throw std::runtime_error("A GPU-resident psi/phi array can only be searched on the GPU.");
     }
@@ -473,10 +482,12 @@ std::vector<Trajectory>& StackSearch::get_all_results() { return results.get_lis
 
 // This function is used only for testing by injecting known result trajectories.
 void StackSearch::set_results(const std::vector<Trajectory>& new_results) {
+    assert_no_result_views();
     results.set_trajectories(new_results);
 }
 
 void StackSearch::clear_results() {
+    assert_no_result_views();
     if (results.on_gpu()) {
         results.move_to_cpu();
     }
@@ -541,6 +552,50 @@ static void stack_search_bindings(py::module& m) {
                  pydocs::DOC_StackSearch_get_number_total_results)
             .def("get_results", &ks::get_results, pydocs::DOC_StackSearch_get_results)
             .def("get_all_results", &ks::get_all_results, pydocs::DOC_StackSearch_get_all_results)
+            .def(
+                    "get_results_view",
+                    [](py::object self) {
+                        // A read-only structured-array view of the result buffer (no copy and no
+                        // per-result Python objects). The buffer is a resizable vector, so the view's
+                        // base object counts itself as a live view for as long as it (or anything
+                        // sliced from it) exists, and the search refuses to change the results
+                        // meanwhile. The base also keeps the search object alive.
+                        struct ViewGuard {
+                            py::object owner;
+                            std::shared_ptr<std::atomic<int>> count;
+                        };
+                        ks& search = self.cast<ks&>();
+                        std::vector<tj>& all = search.get_all_results();
+                        auto* guard = new ViewGuard{self, search.get_result_view_counter()};
+                        guard->count->fetch_add(1);
+                        py::capsule base(guard, [](void* ptr) {
+                            auto* held = static_cast<ViewGuard*>(ptr);
+                            held->count->fetch_sub(1);
+                            delete held;
+                        });
+                        py::array view(py::dtype::of<tj>(), {all.size()}, {sizeof(tj)}, all.data(), base);
+                        py::detail::array_proxy(view.ptr())->flags &= ~py::detail::npy_api::NPY_ARRAY_WRITEABLE_;
+                        return view;
+                    },
+                    "Return a read-only numpy structured view (vx, vy, lh, flux, x, y, obs_count) of all "
+                    "results without copying. While the view, or any array sliced from it, is alive, "
+                    "search_all(), set_results() and clear_results() raise a RuntimeError.")
+            .def(
+                    "get_results_at",
+                    [](ks& search, py::array_t<int64_t, py::array::c_style | py::array::forcecast> indices) {
+                        std::vector<tj>& all = search.get_all_results();
+                        auto idx = indices.unchecked<1>();
+                        std::vector<tj> out;
+                        out.reserve(idx.shape(0));
+                        for (py::ssize_t i = 0; i < idx.shape(0); ++i) {
+                            if (idx(i) < 0 || static_cast<uint64_t>(idx(i)) >= all.size()) {
+                                throw std::out_of_range("Result index out of bounds: " + std::to_string(idx(i)));
+                            }
+                            out.push_back(all[idx(i)]);
+                        }
+                        return out;
+                    },
+                    py::arg("indices"), "Return the results at the given indices, in the given order.")
             .def("set_results", &ks::set_results, pydocs::DOC_StackSearch_set_results)
             .def("clear_results", &ks::clear_results, pydocs::DOC_StackSearch_clear_results)
             .def("compute_max_results", &ks::compute_max_results,
