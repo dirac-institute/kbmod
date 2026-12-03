@@ -121,6 +121,14 @@ public:
     void move_to_gpu();
     void clear_from_gpu();
 
+    // Device-only construction: the float array is allocated on the GPU and filled one
+    // time step at a time, and no host copy is ever made. Host reads (read_psi_phi) are
+    // not available in this state; use the device functions instead.
+    void allocate_device_only(uint64_t num_times, uint64_t height, uint64_t width);
+    void copy_layer_to_device(uint64_t time_index, const float* interleaved_psi_phi);
+    void finalize_device_only(const std::vector<double>& times);
+    inline bool is_device_only() const { return device_only; }
+
     // Should ONLY be called by the utility functions.
     inline void* get_cpu_array_ptr() { return cpu_array_ptr; }
     inline void* get_gpu_array_ptr() { return gpu_array_ptr; }
@@ -132,6 +140,7 @@ public:
 private:
     PsiPhiArrayMeta meta_data;
     bool data_on_gpu;
+    bool device_only = false;
 
     // Pointers to the arrays
     void* cpu_array_ptr = nullptr;

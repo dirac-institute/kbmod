@@ -23,6 +23,20 @@ public:
     StackSearch(std::vector<Image>& sci_imgs, std::vector<Image>& var_imgs, std::vector<Image>& psf_kernels,
                 std::vector<double>& zeroed_times, int num_bytes = -1, bool allow_gpu = true);
 
+    // GPU-resident construction: the psi/phi array lives only on the GPU. Call append_layer()
+    // once per image (in time order) and then finalize_layers() before searching. The host
+    // never holds the psi/phi array; curves and validity are extracted on the GPU.
+    StackSearch(uint64_t num_times, uint64_t img_height, uint64_t img_width);
+    // The images must be float32: a different type is rejected rather than converted. The call
+    // still copies each image once on its way in from numpy, and that copy is freed when the
+    // call returns. The PSF kernel is small and is converted if needed, as it is by the
+    // constructor that takes every image.
+    uint64_t append_layer(Image& sci, Image& var, Image& psf);
+    void finalize_layers(std::vector<double>& zeroed_times);
+    bool gpu_resident() const { return psi_phi_array.is_device_only(); }
+    bool layers_finalized() const { return psi_phi_ready; }
+    uint64_t num_layers_appended() const { return layers_appended; }
+
     // Getters
     uint64_t compute_max_results();
     unsigned int num_images() const { return num_imgs; }
@@ -76,6 +90,10 @@ protected:
 
     // Precomputed and cached search data
     bool psi_phi_preloaded;
+    bool psi_phi_ready = true;  // False while a GPU-resident build is in progress.
+    uint64_t layers_appended = 0;
+    std::vector<float> layer_buffer;  // One interleaved psi/phi layer, reused during the build.
+    void assert_psi_phi_ready() const;
     PsiPhiArray psi_phi_array;
 
     // Results from the grid search.

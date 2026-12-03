@@ -334,6 +334,109 @@ __global__ void searchFilterImages(PsiPhiArrayMeta psi_phi_meta, void *psi_phi_v
     }
 }
 
+/*
+ * Reads the psi and phi values (and why a value is missing) along each trajectory at each
+ * time. One thread per (trajectory, time). Reproduces the host functions
+ * extract_joint_psi_phi_curve and extract_pixel_validity exactly, including how
+ * Trajectory::get_x_index() predicts the pixel: the position is computed in double
+ * precision, narrowed to float, and then floored. The non-fused intrinsics keep the
+ * compiler from contracting the multiply and add, which the host build does not do.
+ */
+__global__ void gatherPsiPhiCurves(PsiPhiArrayMeta psi_phi_meta, void *psi_phi_vect, double *image_times,
+                                   uint64_t num_trajectories, Trajectory *trajectories, float *curves,
+                                   int *validity) {
+    const uint64_t num_times = psi_phi_meta.num_times;
+    const uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx >= num_trajectories * num_times) return;
+    const uint64_t trj_idx = idx / num_times;
+    const uint64_t time_idx = idx % num_times;
+
+    const Trajectory trj = trajectories[trj_idx];
+    const double time = image_times[time_idx];
+    const float x_pos = static_cast<float>(
+            __dadd_rn(__dadd_rn(static_cast<double>(trj.x), __dmul_rn(time, static_cast<double>(trj.vx))),
+                      static_cast<double>(0.5f)));
+    const float y_pos = static_cast<float>(
+            __dadd_rn(__dadd_rn(static_cast<double>(trj.y), __dmul_rn(time, static_cast<double>(trj.vy))),
+                      static_cast<double>(0.5f)));
+    const int x = static_cast<int>(floorf(x_pos));
+    const int y = static_cast<int>(floorf(y_pos));
+
+    float psi = 0.0f;
+    float phi = 0.0f;
+    int reason = InvalidPixelReason::VALID;
+    if ((x < 0) || (y < 0) || (static_cast<uint64_t>(x) >= psi_phi_meta.width) ||
+        (static_cast<uint64_t>(y) >= psi_phi_meta.height)) {
+        reason = InvalidPixelReason::INVALID_BOUNDS;
+    } else {
+        PsiPhi vals = read_encoded_psi_phi(psi_phi_meta, psi_phi_vect, time_idx, y, x);
+        const bool psi_valid = device_pixel_valid(vals.psi);
+        const bool phi_valid = device_pixel_valid(vals.phi);
+        if (psi_valid) psi = vals.psi;
+        if (phi_valid) phi = vals.phi;
+        if (!psi_valid || !phi_valid) reason = InvalidPixelReason::INVALID_MASK;
+    }
+
+    // Curves are stored as all psi values followed by all phi values for each trajectory.
+    if (curves != nullptr) {
+        curves[trj_idx * 2 * num_times + time_idx] = psi;
+        curves[trj_idx * 2 * num_times + num_times + time_idx] = phi;
+    }
+    if (validity != nullptr) validity[trj_idx * num_times + time_idx] = reason;
+}
+
+/*
+ * Extract psi/phi curves and/or per-time validity reasons for a list of trajectories from
+ * a PsiPhiArray that is on the GPU. Either output pointer may be null to skip it.
+ * curves_out holds num_trajectories x (2 * num_times) floats and validity_out holds
+ * num_trajectories x num_times ints, both row-major.
+ */
+extern "C" void deviceGatherCurves(PsiPhiArray &psi_phi_array, Trajectory *trajectories,
+                                   uint64_t num_trajectories, float *curves_out, int *validity_out) {
+    if (!psi_phi_array.on_gpu() || psi_phi_array.get_gpu_array_ptr() == nullptr) {
+        throw std::runtime_error("PsiPhi data is not on GPU.");
+    }
+    if (psi_phi_array.get_gpu_time_array_ptr() == nullptr) {
+        throw std::runtime_error("GPU time data has not been created.");
+    }
+    if (num_trajectories == 0) return;
+    if (trajectories == nullptr) throw std::runtime_error("Invalid trajectory pointer.");
+    if ((curves_out == nullptr) && (validity_out == nullptr)) return;
+
+    const uint64_t num_times = psi_phi_array.get_num_times();
+    const uint64_t total = num_trajectories * num_times;
+    const unsigned int threads = 256;
+    const uint64_t blocks = (total + threads - 1) / threads;
+    if (blocks > 2147483647ULL) {
+        throw std::runtime_error("Too many trajectories to gather at once: " + std::to_string(num_trajectories));
+    }
+
+    GPUArray<Trajectory> device_trjs(num_trajectories, true);
+    device_trjs.copy_array_into_subset_of_gpu(trajectories, 0, num_trajectories);
+    GPUArray<float> device_curves(2 * total, false);
+    GPUArray<int> device_validity(total, false);
+    if (curves_out != nullptr) device_curves.allocate_gpu_memory();
+    if (validity_out != nullptr) device_validity.allocate_gpu_memory();
+
+    gatherPsiPhiCurves<<<static_cast<unsigned int>(blocks), threads>>>(
+            psi_phi_array.get_meta_data(), psi_phi_array.get_gpu_array_ptr(),
+            psi_phi_array.get_gpu_time_array_ptr(), num_trajectories, device_trjs.get_ptr(),
+            (curves_out != nullptr) ? device_curves.get_ptr() : nullptr,
+            (validity_out != nullptr) ? device_validity.get_ptr() : nullptr);
+    cudaError_t launch_status = cudaGetLastError();
+    if (launch_status != cudaSuccess) {
+        throw std::runtime_error("GPU gather kernel launch failed. Error code = " +
+                                 std::to_string(launch_status));
+    }
+    cudaError_t res_code = cudaDeviceSynchronize();
+    if (res_code != cudaSuccess) {
+        throw std::runtime_error("GPU gather failed. Error code = " + std::to_string(res_code));
+    }
+
+    if (curves_out != nullptr) device_curves.copy_subset_of_gpu_into_array(curves_out, 0, 2 * total);
+    if (validity_out != nullptr) device_validity.copy_subset_of_gpu_into_array(validity_out, 0, total);
+}
+
 extern "C" void deviceSearchFilter(PsiPhiArray &psi_phi_array, SearchParameters params,
                                    TrajectoryList &trj_to_search, TrajectoryList &results) {
     // Check the hard coded maximum number of images against the num_images.

@@ -360,6 +360,49 @@ class SearchRunner:
         # Return the extracted and unfiltered results.
         return keep
 
+    def _build_gpu_resident_search(self, config, stack):
+        """Build a `kb.StackSearch` whose psi/phi array lives only on the GPU.
+
+        Each image's psi and phi are generated and uploaded in turn, so the host holds
+        neither the psi/phi array nor the temporary psi/phi images for the stack. Each
+        science and variance image is freed as soon as it has been consumed.
+
+        Parameters
+        ----------
+        config : `SearchConfiguration`
+            The configuration parameters
+        stack : `ImageStackPy`
+            The stack of image data. Its science and variance images are released
+            in place (set to None); times, PSFs and dimensions are kept. The stack,
+            and a WorkUnit that holds it, therefore cannot be searched again:
+            ``run_search`` raises a ValueError if it is given a released stack.
+            Callers that run several searches on one loaded WorkUnit should leave
+            ``gpu_resident_psi_phi`` off or reload between searches.
+
+        Returns
+        -------
+        search : `kb.StackSearch`
+            The search object, ready to configure and run.
+        """
+        problems = config.gpu_resident_conflicts()
+        if problems:
+            raise ValueError(" ".join(problems))
+        if not kb.kb_has_gpu():
+            raise ValueError("gpu_resident_psi_phi requires a GPU.")
+        self._start_phase("GPU-resident psi/phi build")
+
+        search = kb.StackSearch(stack.num_times, stack.height, stack.width)
+        for idx in range(stack.num_times):
+            self._check_timeout()
+            search.append_layer(stack.sci[idx], stack.var[idx], stack.psfs[idx])
+            # Drop the stack's references so the pixel data can be freed now.
+            stack.sci[idx] = None
+            stack.var[idx] = None
+        search.finalize_layers(stack.zeroed_times)
+        logger.info(f"Built psi/phi for {stack.num_times} images on the GPU and released the images.")
+        self._end_phase("GPU-resident psi/phi build")
+        return search
+
     def do_core_search(self, config, stack, trj_generator):
         """Performs search on the GPU.
 
@@ -384,13 +427,16 @@ class SearchRunner:
             raise ValueError("Insufficient GPU memory to conduct the search.")
 
         # Create the search object which will hold intermediate data and results.
-        search = kb.StackSearch(
-            stack.sci,
-            stack.var,
-            stack.psfs,
-            stack.zeroed_times,
-            config["encode_num_bytes"],
-        )
+        if config["gpu_resident_psi_phi"]:
+            search = self._build_gpu_resident_search(config, stack)
+        else:
+            search = kb.StackSearch(
+                stack.sci,
+                stack.var,
+                stack.psfs,
+                stack.zeroed_times,
+                config["encode_num_bytes"],
+            )
         configure_kb_search_stack(search, config)
 
         # Generate the candidates and remove any duplicates (if needed).
@@ -460,6 +506,13 @@ class SearchRunner:
             logger.debug(kb.stat_gpu_memory_mb())
             logger.debug("Config:")
             logger.debug(str(config))
+
+        # A gpu_resident_psi_phi search frees the images of the stack it is given.
+        if any(img is None for img in stack.sci) or any(img is None for img in stack.var):
+            raise ValueError(
+                "The image stack has no pixel data: an earlier gpu_resident_psi_phi search released it. "
+                "Reload the WorkUnit or image stack to search it again."
+            )
 
         # Filter invalid images if needed. We do this at the WorkUnit level if one is provided
         # so that the metadata is correctly handled. Otherwise we just filter the image stack.
