@@ -168,7 +168,7 @@ public:
         copy_array_into_subset_of_gpu(data.data(), start_index, data.size());
     }
 
-    // Copy a a subset of the full GPU memory into a CPU array.
+    // Copy a subset of the full GPU memory into a CPU array.
     // This is used when loading data into the GPU in pieces.
     void copy_subset_of_gpu_into_array(T* data_ptr, uint64_t start_index, uint64_t data_size) {
         if (data_size == 0) return;  // Nothing to do.
