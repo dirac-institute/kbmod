@@ -1,11 +1,14 @@
 import random
 import unittest
+from types import ModuleType
+from unittest.mock import Mock, patch
 
+import astropy.units as u
 import numpy as np
 from astropy.table import Table
 
 from kbmod.fake_data.fake_data_creator import create_fake_times
-from kbmod.filters.known_object_filters import KnownObjsMatcher
+from kbmod.filters.known_object_filters import KnownObjsMatcher, fetch_mpc_observations
 from kbmod.results import Results
 from kbmod.search import Trajectory
 from kbmod.trajectory_utils import trajectory_predict_skypos
@@ -276,6 +279,50 @@ class TestKnownObjMatcher(unittest.TestCase):
 
         empty_res = empty_objs.mark_matched_obs_invalid(empty_res, drop_empty_rows=True)
         self.assertEqual(0, len(empty_res))
+
+    def test_mpc_observations_feed_known_object_matcher(self):
+        # Use a position from a valid observation of result 1. Separately build
+        # the input table in the MPC format, whose epochs are Julian dates.
+        index = np.flatnonzero(self.obs_valid[1])[0]
+        mjd = self.obstimes[index]
+        position = trajectory_predict_skypos(self.res.make_trajectory_list()[1], self.wcs, self.obstimes)[
+            index
+        ]
+        reported = Table(
+            {
+                "epoch": [mjd + 2_400_000.5] * u.d,
+                "RA": [position.ra.deg] * u.deg,
+                "DEC": [position.dec.deg] * u.deg,
+                "desig": ["2026 ED138"],
+                "observatory": ["W84"],
+            }
+        )
+        astroquery_mpc = ModuleType("astroquery.mpc")
+        astroquery_mpc.MPC = Mock()
+        astroquery_mpc.MPC.get_observations.return_value = reported
+        with patch.dict("sys.modules", {"astroquery.mpc": astroquery_mpc}):
+            catalog = fetch_mpc_observations("2026 ED138", cache=False)
+
+        astroquery_mpc.MPC.get_observations.assert_called_once_with("2026 ED138", cache=False)
+        self.assertNotIn("Name", reported.colnames)
+        self.assertNotIn("mjd_mid", reported.colnames)
+        self.assertAlmostEqual(catalog["mjd_mid"][0], mjd, places=8)
+        self.assertEqual(catalog.meta["mjd_mid_scale"], "utc")
+        self.assertEqual(catalog["observatory"][0], "W84")
+        self.assertEqual(catalog["RA"].unit, u.deg)
+        self.assertEqual(catalog["DEC"].unit, u.deg)
+
+        matcher = KnownObjsMatcher(catalog, self.obstimes, self.matcher_name)
+        matched = matcher.match(self.res, self.wcs)
+        self.assertTrue(matched[self.matcher_name][1]["2026 ED138"][index])
+
+    def test_mpc_retrieval_preserves_errors(self):
+        astroquery_mpc = ModuleType("astroquery.mpc")
+        astroquery_mpc.MPC = Mock()
+        astroquery_mpc.MPC.get_observations.side_effect = TimeoutError("MPC query timed out")
+        with patch.dict("sys.modules", {"astroquery.mpc": astroquery_mpc}):
+            with self.assertRaisesRegex(TimeoutError, "MPC query timed out"):
+                fetch_mpc_observations(12893)
 
     def test_match(self):
         # We expect to find only the objects close in time and space to our results,
