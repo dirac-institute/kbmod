@@ -2,7 +2,7 @@ Module: known_object_filters
 ============================
 
 Retrieve reported observations from the Minor Planet Center
-----------------------------------------------------------
+-----------------------------------------------------------
 
 Install the optional ``kbmod[mpc]`` extra to retrieve observations by official object number or
 unpacked designation. Pass the returned table and the UTC MJD times of your image stack to the
