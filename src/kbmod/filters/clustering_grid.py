@@ -203,21 +203,17 @@ def apply_trajectory_grid_filter(trajectories, bin_width, max_dt):
     return grid_filter.get_trajectories(), grid_filter.get_indices()
 
 
-def apply_trajectory_grid_filter_columns(
-    x, y, vx, vy, lh, bin_width, max_dt, block_bins=16, slice_rows=8_000_000
-):
-    """Remove near duplicates from columns of trajectory data, one block of starting
-    pixels at a time.
+def apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt):
+    """Remove near duplicates from columns of trajectory data.
 
-    Gives the same rows in the same order as ``apply_trajectory_grid_filter`` on the
-    equivalent list of trajectories, but needs no per-trajectory Python object and
-    holds working arrays for only one block at a time.
+    Trajectories are grouped into bins by their starting and ending pixels, as in
+    ``TrajectoryClusterGrid``, and the one with the highest likelihood in each bin
+    is kept. No per-trajectory Python object is created.
 
-    This is exact, not approximate: a trajectory's bin includes the bin of its starting
-    x pixel, so every member of a bin lies in the same block of starting x bins and
-    blocks can be filtered independently. Within a bin the earliest row at the bin's
-    highest likelihood is kept (a later row replaces the current one only if strictly
-    better), and bins are returned in order of first appearance.
+    Trajectories with a NaN likelihood are dropped. Apart from that, this gives the same
+    rows in the same order as ``apply_trajectory_grid_filter`` on the equivalent list of
+    trajectories: when several rows of a bin share its highest likelihood the earliest
+    one is kept, and bins are returned in order of first appearance.
 
     Parameters
     ----------
@@ -231,24 +227,25 @@ def apply_trajectory_grid_filter_columns(
         The width of the spatial bins (in pixels).
     max_dt : `float`
         The time between the first and last images.
-    block_bins : `int`
-        The number of starting x bins filtered together. Smaller uses less memory.
-    slice_rows : `int`
-        The number of rows examined at once when labelling blocks.
 
     Returns
     -------
     indices : `numpy.ndarray`
-        The indices of the kept trajectories, in the order
-        ``apply_trajectory_grid_filter`` returns them.
+        The indices of the kept trajectories.
     """
     if bin_width < 1 or not np.isfinite(bin_width):
         raise ValueError(f"Bin width must be at least 1. Got {bin_width}.")
     if max_dt < 0 or not np.isfinite(max_dt):
         raise ValueError(f"Max time must be >= 0. Got {max_dt}.")
-    if block_bins < 1:
-        raise ValueError(f"block_bins must be at least 1. Got {block_bins}.")
-    num = len(x)
+    x, y, vx, vy = np.asarray(x), np.asarray(y), np.asarray(vx), np.asarray(vy)
+    lh = np.asarray(lh, dtype=np.float32)
+
+    # Drop the trajectories with a NaN likelihood, remembering which rows are left.
+    valid = None
+    if np.isnan(lh).any():
+        valid = np.flatnonzero(~np.isnan(lh))
+        x, y, vx, vy, lh = x[valid], y[valid], vx[valid], vy[valid], lh[valid]
+    num = len(lh)
     if num == 0:
         return np.zeros(0, dtype=np.int64)
     bw = float(bin_width)
@@ -257,53 +254,31 @@ def apply_trajectory_grid_filter_columns(
     def _bins(pos, vel=None):
         # The same float64 arithmetic and truncation toward zero as TrajectoryClusterGrid:
         # int(x / bw) and int((x + max_time * vx) / bw) with vx widened from float32.
-        pos = np.asarray(pos).astype(np.float64)
+        pos = pos.astype(np.float64)
         if vel is not None:
-            pos = pos + max_time * np.asarray(vel, dtype=np.float32).astype(np.float64)
+            pos = pos + max_time * vel.astype(np.float32, copy=False).astype(np.float64)
         return (pos / bw).astype(np.int64)
 
-    # Label each row with its block of starting x bins, a slice at a time.
-    block = np.empty(num, dtype=np.int32)
-    for start in range(0, num, slice_rows):
-        stop = min(start + slice_rows, num)
-        block[start:stop] = np.floor_divide(_bins(x[start:stop]), block_bins)
+    # The bin of each row: its starting pixel bin and its ending pixel bin.
+    xs, ys = _bins(x), _bins(y)
+    xe, ye = _bins(x, vx), _bins(y, vy)
 
-    kept_parts = []
-    first_parts = []
-    for label in range(int(block.min()), int(block.max()) + 1):
-        rows = np.flatnonzero(block == label)  # ascending, so the original order is preserved
-        if len(rows) == 0:
-            continue
-        xs = _bins(x[rows])
-        ys = _bins(y[rows])
-        xe = _bins(x[rows], vx[rows])
-        ye = _bins(y[rows], vy[rows])
+    # Sort the rows lexicographically by their (xs, ys, xe, ye) bin, so that the rows of a bin
+    # end up together, and within a bin by falling likelihood. lexsort is stable, so rows that
+    # tie on likelihood stay in their original order. The first row of each bin is then the
+    # earliest row at the bin's highest likelihood, which is the one to keep.
+    order = np.lexsort((-lh, ye, xe, ys, xs))
+    xs, ys, xe, ye = xs[order], ys[order], xe[order], ye[order]
 
-        # Group rows by bin. lexsort is stable, so rows of a bin stay in their original order.
-        order = np.lexsort((ye, xe, ys, xs))
-        xs, ys, xe, ye = xs[order], ys[order], xe[order], ye[order]
-        new_bin = np.ones(len(rows), dtype=bool)
-        new_bin[1:] = (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1]) | (xe[1:] != xe[:-1]) | (ye[1:] != ye[:-1])
-        del xs, ys, xe, ye
-        starts = np.flatnonzero(new_bin)
-        group = np.cumsum(new_bin) - 1
-        del new_bin
+    # A new bin starts wherever any of the four bin coordinates changes.
+    new_bin = np.ones(num, dtype=bool)
+    new_bin[1:] = (xs[1:] != xs[:-1]) | (ys[1:] != ys[:-1]) | (xe[1:] != xe[:-1]) | (ye[1:] != ye[:-1])
+    del xs, ys, xe, ye
+    starts = np.flatnonzero(new_bin)
+    del new_bin
 
-        lh_sorted = np.asarray(lh[rows], dtype=np.float32)[order]
-        best_lh = np.fmax.reduceat(lh_sorted, starts)  # max ignoring NaN (NaN if the bin is all NaN)
-        hits = np.flatnonzero(lh_sorted == best_lh[group])  # NaN never matches
-        hit_groups, first_hit = np.unique(group[hits], return_index=True)
-        best = starts.copy()
-        best[hit_groups] = hits[first_hit]  # the earliest row at the bin's highest likelihood
-        # A bin whose first row has a NaN likelihood keeps that row: nothing compares greater.
-        nan_first = np.isnan(lh_sorted[starts])
-        best[nan_first] = starts[nan_first]
-
-        kept_parts.append(rows[order[best]])
-        first_parts.append(rows[order[starts]])
-        del rows, order, group, lh_sorted, hits
-
-    kept = np.concatenate(kept_parts)
-    first_seen = np.concatenate(first_parts)
-    # Bins come out in the order their first member appeared.
-    return kept[np.argsort(first_seen, kind="stable")].astype(np.int64)
+    kept = order[starts]  # The row kept for each bin.
+    first_seen = np.minimum.reduceat(order, starts)  # The earliest row of each bin.
+    # Return the bins in the order their first row appeared, as the list-based filter does.
+    kept = kept[np.argsort(first_seen, kind="stable")].astype(np.int64)
+    return kept if valid is None else valid[kept]

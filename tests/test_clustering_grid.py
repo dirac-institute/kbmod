@@ -119,17 +119,17 @@ class test_trajectory_cluster_grid(unittest.TestCase):
 
 
 class test_trajectory_grid_filter_columns(unittest.TestCase):
-    def _compare(self, x, y, vx, vy, lh, bin_width, max_dt, **kwargs):
+    def _compare(self, x, y, vx, vy, lh, bin_width, max_dt):
         trjs = [
             Trajectory(int(x[i]), int(y[i]), float(vx[i]), float(vy[i]), 1.0, float(lh[i]), 5)
             for i in range(len(x))
         ]
         _, expected = apply_trajectory_grid_filter(trjs, bin_width, max_dt)
-        found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt, **kwargs)
+        found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt)
         self.assertEqual(found.tolist(), [int(i) for i in expected])
 
     def test_matches_grid_filter(self):
-        """The block-wise column filter keeps the same rows in the same order."""
+        """The column filter keeps the same rows in the same order as the list-based one."""
         rng = np.random.default_rng(101)
         num = 6000
         for bin_width, max_dt, sort_desc in [
@@ -148,17 +148,51 @@ class test_trajectory_grid_filter_columns(unittest.TestCase):
             if sort_desc:
                 order = np.argsort(-lh, kind="stable")
                 x, y, vx, vy, lh = x[order], y[order], vx[order], vy[order], lh[order]
-            for block_bins in (1, 4, 1000):
-                self._compare(x, y, vx, vy, lh, bin_width, max_dt, block_bins=block_bins, slice_rows=777)
+            self._compare(x, y, vx, vy, lh, bin_width, max_dt)
 
-    def test_nan_likelihoods(self):
-        """A bin whose first row is NaN keeps it; NaN rows never replace a kept row."""
+    def test_ties_keep_the_earliest_row(self):
+        """Rows that share a bin's highest likelihood: the earliest is kept, wherever it sits."""
+        x = np.array([5, 5, 5, 5, 40, 40, 40], dtype=np.int32)
+        y = np.zeros(7, dtype=np.int32)
+        vx = np.zeros(7, dtype=np.float32)
+        vy = np.zeros(7, dtype=np.float32)
+        lh = np.array([3.0, 9.0, 9.0, 9.0, 6.0, 2.0, 6.0], dtype=np.float32)
+        found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, 10, 1.0)
+        self.assertEqual(found.tolist(), [1, 4])
+        self._compare(x, y, vx, vy, lh, 10, 1.0)
+
+    def test_nan_likelihoods_are_dropped(self):
+        """A row with a NaN likelihood is never returned, even when it is alone in its bin."""
         x = np.array([5, 5, 5, 40, 40, 40, 80], dtype=np.int32)
         y = np.zeros(7, dtype=np.int32)
         vx = np.zeros(7, dtype=np.float32)
         vy = np.zeros(7, dtype=np.float32)
         lh = np.array([np.nan, 9.0, 3.0, 2.0, np.nan, 6.0, np.nan], dtype=np.float32)
-        self._compare(x, y, vx, vy, lh, 10, 1.0, block_bins=2)
+        found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, 10, 1.0)
+        # The bin at x=5 keeps row 1, the bin at x=40 keeps row 5 and the bin at x=80 is empty.
+        self.assertEqual(found.tolist(), [1, 5])
+
+        # The rows that are left are filtered as if the NaN rows had never been there.
+        rng = np.random.default_rng(55)
+        num = 3000
+        x = rng.integers(0, 100, num).astype(np.int32)
+        y = rng.integers(0, 100, num).astype(np.int32)
+        vx = rng.uniform(-10.0, 10.0, num).astype(np.float32)
+        vy = rng.uniform(-10.0, 10.0, num).astype(np.float32)
+        lh = rng.choice(np.linspace(4.0, 9.0, 12), num).astype(np.float32)
+        lh[rng.random(num) < 0.2] = np.nan
+        rows = np.flatnonzero(~np.isnan(lh))
+        found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, 10, 2.0)
+        expected = apply_trajectory_grid_filter_columns(
+            x[rows], y[rows], vx[rows], vy[rows], lh[rows], 10, 2.0
+        )
+        self.assertEqual(found.tolist(), rows[expected].tolist())
+        self._compare(x[rows], y[rows], vx[rows], vy[rows], lh[rows], 10, 2.0)
+
+        all_nan = np.full(7, np.nan, dtype=np.float32)
+        self.assertEqual(
+            len(apply_trajectory_grid_filter_columns(x[:7], y[:7], vx[:7], vy[:7], all_nan, 10, 1.0)), 0
+        )
 
     def test_structured_view_columns(self):
         """Strided field views of a structured array (the result buffer layout) work."""
@@ -180,7 +214,7 @@ class test_trajectory_grid_filter_columns(unittest.TestCase):
         rec["vx"] = rng.uniform(-5, 5, 2000)
         rec["vy"] = rng.uniform(-5, 5, 2000)
         rec["lh"] = np.sort(rng.uniform(4, 20, 2000))[::-1]
-        self._compare(rec["x"], rec["y"], rec["vx"], rec["vy"], rec["lh"], 10, 2.0, block_bins=3)
+        self._compare(rec["x"], rec["y"], rec["vx"], rec["vy"], rec["lh"], 10, 2.0)
 
     def test_empty_and_invalid(self):
         empty_i = np.zeros(0, dtype=np.int32)

@@ -298,10 +298,16 @@ class SearchRunner:
 
         keep = Results(track_filtered=config["track_filtered"])
 
+        # Near duplicates are removed in one of two ways: on columns of the raw result buffer
+        # (chunked_near_dup) or on the list of every result.
         near_dup = config["near_dup_thresh"] is not None and config["near_dup_thresh"] > 0
+        if near_dup:
+            bin_width = config["near_dup_thresh"]
+            max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
+
         if near_dup and config["chunked_near_dup"]:
-            # Filter near duplicates on a view of the raw result buffer, so that a Python
-            # object is created only for each trajectory that survives.
+            # Filter on a view of the raw result buffer, so that a Python object is created
+            # only for each trajectory that survives.
             num_results = search.get_number_total_results()
             logger.info(f"Retrieving Results (total={num_results})")
             if num_results < 1:
@@ -312,9 +318,7 @@ class SearchRunner:
             logger.info(f"Min. Likelihood = {columns['lh'][-1]}")
 
             self._start_phase("near duplicate removal")
-            bin_width = config["near_dup_thresh"]
-            max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
-            logger.info(f"Prefiltering Near Duplicates in blocks (bin_width={bin_width}, max_dt={max_dt})")
+            logger.info(f"Prefiltering Near Duplicates by column (bin_width={bin_width}, max_dt={max_dt})")
             keep_indices = apply_trajectory_grid_filter_columns(
                 columns["x"], columns["y"], columns["vx"], columns["vy"], columns["lh"], bin_width, max_dt
             )
@@ -323,7 +327,6 @@ class SearchRunner:
             del keep_indices
             logger.info(f"After prefiltering {len(result_trjs)} remaining.")
             self._end_phase("near duplicate removal")
-            near_dup = False  # Done.
         else:
             # Retrieve a reference to all the results and compile the results table.
             result_trjs = search.get_all_results()
@@ -334,15 +337,12 @@ class SearchRunner:
             logger.info(f"Max Likelihood = {result_trjs[0].lh}")
             logger.info(f"Min. Likelihood = {result_trjs[-1].lh}")
 
-        # Perform near duplicate filtering.
-        if near_dup:
-            self._start_phase("near duplicate removal")
-            bin_width = config["near_dup_thresh"]
-            max_dt = np.max(search.zeroed_times) - np.min(search.zeroed_times)
-            logger.info(f"Prefiltering Near Duplicates (bin_width={bin_width}, max_dt={max_dt})")
-            result_trjs, _ = apply_trajectory_grid_filter(result_trjs, bin_width, max_dt)
-            logger.info(f"After prefiltering {len(result_trjs)} remaining.")
-            self._end_phase("near duplicate removal")
+            if near_dup:
+                self._start_phase("near duplicate removal")
+                logger.info(f"Prefiltering Near Duplicates (bin_width={bin_width}, max_dt={max_dt})")
+                result_trjs, _ = apply_trajectory_grid_filter(result_trjs, bin_width, max_dt)
+                logger.info(f"After prefiltering {len(result_trjs)} remaining.")
+                self._end_phase("near duplicate removal")
 
         # Transform the results into a Result table in batches while doing sigma-G filtering.
         batch_start = 0
@@ -448,6 +448,9 @@ class SearchRunner:
             The stack of image data.
         trj_generator : `TrajectoryGenerator`
             The object to generate the candidate trajectories for each pixel.
+        result_writer : `ResultsStreamWriter`, optional
+            If provided, the results are written out in batches as they are produced
+            and the returned `Results` is empty.
 
         Returns
         -------
@@ -492,10 +495,7 @@ class SearchRunner:
         self._end_phase("grid search")
 
         # Load the results.
-        if result_writer is not None:
-            keep = self.load_and_filter_results(search, config, result_writer=result_writer)
-        else:
-            keep = self.load_and_filter_results(search, config)
+        keep = self.load_and_filter_results(search, config, result_writer=result_writer)
 
         # Delete the search object to force the memory cleanup.
         # Of the psi/phi images on CPU and GPU.
@@ -609,17 +609,13 @@ class SearchRunner:
                 mjd_utc_mid=np.asarray(stack.times),
                 table_meta={"image_selection": image_selection},
                 drop_columns=config["drop_columns"],
-                separate_col_files=config["separate_col_files"],
             )
         try:
+            keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
             if result_writer is not None:
-                keep = self.do_core_search(config, stack, trj_generator, result_writer=result_writer)
                 # The rows are on disk. Finish the file here (writing an empty table if nothing
                 # was kept), so that any failure up to this point drops the partial file.
                 result_writer.close(empty_results=keep)
-            else:
-                # Subclasses may override do_core_search with its original signature.
-                keep = self.do_core_search(config, stack, trj_generator)
         except:
             if result_writer is not None:
                 result_writer.abort()

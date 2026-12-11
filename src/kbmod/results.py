@@ -1304,9 +1304,6 @@ class ResultsStreamWriter:
         Entries to set directly in each batch's table meta data.
     drop_columns : `list` of `str`, optional
         Columns to leave out of the output.
-    separate_col_files : `list` of `str`, optional
-        The ``separate_col_files`` setting. Streaming writes a single file, so a
-        pattern that matches a column of a batch raises a ValueError.
     overwrite : `bool`
         Overwrite an existing file. [default: True]
     temp_dir : `str` or `Path`, optional
@@ -1329,7 +1326,6 @@ class ResultsStreamWriter:
         mjd_utc_mid=None,
         table_meta=None,
         drop_columns=None,
-        separate_col_files=None,
         overwrite=True,
         temp_dir=None,
     ):
@@ -1343,7 +1339,6 @@ class ResultsStreamWriter:
         self.mjd_utc_mid = mjd_utc_mid
         self.table_meta = {} if table_meta is None else table_meta
         self.drop_columns = [] if drop_columns is None else list(drop_columns)
-        self.separate_col_files = [] if separate_col_files is None else list(separate_col_files)
         self._empty_template = None
         self.num_rows = 0
         self.num_batches = 0
@@ -1374,17 +1369,16 @@ class ResultsStreamWriter:
         into masked columns. The file records the column types, so do the same
         stack here.
         """
-        for pattern in self.separate_col_files:
-            matched = [col for col in results.colnames if re.fullmatch(pattern, col)]
-            if matched:
-                raise ValueError(
-                    f"Streaming results cannot write separate column files; pattern {pattern!r} matches {matched}."
-                )
         results.table = vstack([Results().table, results.table])
         return results
 
     def _write_single(self, results, path):
-        """Write one Results object with the standard writer and meta data."""
+        """Write one Results object with the standard writer and meta data.
+
+        Every batch carries the WCS and meta data, so that each goes through the standard
+        writer unchanged. A batch file is temporary and only the first one's meta data
+        reaches the output, so this costs a few kilobytes per batch while it exists.
+        """
         if self.wcs is not None:
             results.wcs = self.wcs
         for key, val in self.table_meta.items():

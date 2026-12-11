@@ -181,8 +181,10 @@ class TestStreamingResults(unittest.TestCase):
         work.config = _make_config(out, streaming_results=True, chunked_near_dup=True)
         runner = SearchRunner()
         original = runner.load_and_filter_results
+        size = len(stock) // 5
+        self.assertGreater(size, 0)
         runner.load_and_filter_results = lambda search, config, **kw: original(
-            search, config, batch_size=max(1, len(stock) // 5), **kw
+            search, config, batch_size=size, **kw
         )
         runner.run_search_from_work_unit(work)
         import pyarrow.parquet as pq
@@ -227,7 +229,8 @@ class TestStreamingResults(unittest.TestCase):
         """The file must describe its columns as the in-memory path does (masked per-observation
         columns), for one batch and for several."""
         stock, _ = self._run("cls_stock")
-        size = max(1, len(stock) // 4)
+        size = len(stock) // 4
+        self.assertGreater(size, 0)  # Enough rows for several batches.
         self._run_batched("cls_stock_b", size)
         self._run("cls_stream", streaming_results=True)
         streamed, _ = self._run_batched("cls_stream_b", size, streaming_results=True, chunked_near_dup=True)
@@ -288,23 +291,6 @@ class TestStreamingResults(unittest.TestCase):
         second = search.get_results_view()
         del search  # The view keeps the search object alive.
         self.assertEqual(len(second), 200)
-
-    def test_original_do_core_search_signature_still_works(self):
-        """A runner subclass written against the three-argument do_core_search keeps working."""
-        calls = []
-
-        class OldStyleRunner(SearchRunner):
-            def do_core_search(self, config, stack, trj_generator):
-                calls.append(1)
-                return super().do_core_search(config, stack, trj_generator)
-
-        stock, _ = self._run("old_stock")
-        out = self.dir / "old_runner.parquet"
-        work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
-        work.config = _make_config(out)
-        OldStyleRunner().run_search_from_work_unit(work)
-        self.assertEqual(calls, [1])
-        self._assert_same_tables(stock, Results.read_table(out))
 
     def test_temporary_files(self):
         """Temporary files sit beside the output under fixed names, are removed on success and on
@@ -402,16 +388,6 @@ class TestStreamingResults(unittest.TestCase):
             self.assertTrue(
                 _make_config(out, separate_col_files=patterns[:1] if patterns != ["("] else []).validate()
             )
-        # The writer also refuses, in case a column appears that the configuration check does not know.
-        writer = ResultsStreamWriter(out, separate_col_files=["extra"])
-        batch = Results.from_trajectories(
-            [Trajectory(x=1, y=2, vx=0.0, vy=0.0, flux=1.0, lh=5.0, obs_count=3)]
-        )
-        batch.table["extra"] = [1.0]
-        with self.assertRaises(ValueError):
-            writer.write(batch)
-        writer.abort()
-        self.assertFalse(out.exists())
 
     def test_conflicting_settings_are_rejected(self):
         out = self.dir / "c.parquet"

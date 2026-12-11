@@ -407,8 +407,8 @@ _SUPPORTED_PARAMS = [
         default_value=False,
         description=(
             "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
-            "results, one block of starting pixels at a time, instead of on a list of every "
-            "result. Gives the same rows in the same order with lower peak host memory."
+            "results instead of on a list of every result. Gives the same rows in the same order "
+            "with lower peak host memory, except that results with a NaN likelihood are dropped."
         ),
         section="filtering",
         validate_func=lambda x: isinstance(x, bool),

@@ -51,10 +51,11 @@ Configuration Parameters
 +------------------------+-----------------------------+----------------------------------------+
 | ``chunked_near_dup``   | False                       | If True, run the near-duplicate        |
 |                        |                             | prefilter (``near_dup_thresh``) on     |
-|                        |                             | columns of the raw results, one block  |
-|                        |                             | of starting pixels at a time. Gives    |
-|                        |                             | the same rows in the same order with   |
-|                        |                             | lower peak host memory.                |
+|                        |                             | columns of the raw results instead of  |
+|                        |                             | on a list of every result. Gives the   |
+|                        |                             | same rows in the same order with lower |
+|                        |                             | peak host memory, except that results  |
+|                        |                             | with a NaN likelihood are dropped.     |
 +------------------------+-----------------------------+----------------------------------------+
 | ``clip_negative``      | False                       | An option used with sigmaG filtering,  |
 |                        |                             | remove all negative values prior to    |
@@ -206,8 +207,9 @@ Configuration Parameters
 |                        |                             | produced instead of building the whole |
 |                        |                             | table in memory. Requires              |
 |                        |                             | ``do_clustering: false``,              |
-|                        |                             | ``max_results: -1``, ``stamp_type:     |
-|                        |                             | null`` and ``compute_ra_dec: false``   |
+|                        |                             | ``max_results: -1``,                   |
+|                        |                             | ``stamp_type: null`` and               |
+|                        |                             | ``compute_ra_dec: false``              |
 |                        |                             | (all four differ from the defaults),   |
 |                        |                             | no coadds or stamp filters, and a      |
 |                        |                             | parquet ``result_filename``. The       |
