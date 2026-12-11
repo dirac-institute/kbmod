@@ -70,6 +70,7 @@ Repository = "https://github.com/dirac-institute/kbmod"
 Changelog = "https://epyc.astro.washington.edu/~kbmod/project_details/release_notes.html"
 
 [project.optional-dependencies]
+mpc = ["astroquery>=0.4.12"]
 analysis = [
     "ephem>=4.1",
     "ipympl",

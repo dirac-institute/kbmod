@@ -1,12 +1,56 @@
 import astropy.units as u
 import numpy as np
 from astropy.coordinates import SkyCoord, search_around_sky
+from astropy.time import Time
 
 import kbmod.search as kb
 from kbmod.trajectory_utils import trajectory_predict_skypos
 from collections import Counter
 
 logger = kb.Logging.getLogger(__name__)
+
+
+def fetch_mpc_observations(object_id, *, cache=True):
+    """Fetch reported Minor Planet Center observations for one object.
+
+    Parameters
+    ----------
+    object_id : int or str
+        An official object number or an unpacked designation accepted by Astroquery.
+    cache : bool, optional
+        Allow Astroquery to use its response cache. Default is True.
+
+    Returns
+    -------
+    astropy.table.Table
+        The original MPC observation columns, plus ``mjd_mid`` in UTC and
+        ``Name`` with the requested object identifier. The table can be used with
+        the default columns of `KnownObjsMatcher`. The MPC columns include
+        reported coordinates in degrees, the original epoch and observatory code.
+
+    Raises
+    ------
+    ImportError
+        The optional MPC dependencies are unavailable.
+
+    Notes
+    -----
+    Astroquery supplies the observed positions and handles query errors.
+    Use stack observation times in UTC when matching this table.
+    """
+    try:
+        from astroquery.mpc import MPC
+    except ModuleNotFoundError as error:
+        if error.name != "astroquery":
+            raise
+        raise ImportError("Fetching observations requires the `kbmod[mpc]` extra.") from error
+
+    observations = MPC.get_observations(object_id, cache=cache).copy()
+    observations["mjd_mid"] = Time(observations["epoch"], format="jd", scale="utc").mjd
+    observations["Name"] = np.repeat(str(object_id), len(observations))
+    observations.meta["observation_source"] = "Minor Planet Center"
+    observations.meta["mjd_mid_scale"] = "utc"
+    return observations
 
 
 class KnownObjsMatcher:
