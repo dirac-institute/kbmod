@@ -6,6 +6,7 @@ import copy
 import csv
 import logging
 import numpy as np
+import os
 import re
 import uuid
 
@@ -1279,6 +1280,184 @@ class Results:
 
         trj_list = Results.load_trajectory_file(filename)
         return cls.from_trajectories(trj_list, track_filtered)
+
+
+class ResultsStreamWriter:
+    """Write a results table to one parquet file a batch at a time.
+
+    Each batch goes through ``write_results_to_files_destructive`` (so columns,
+    types and table meta data match a single-shot write) into a temporary file,
+    and is then appended to the output as its own row group. The output appears
+    under its final name only when ``close`` succeeds.
+
+    Parameters
+    ----------
+    filename : `str` or `Path`
+        The parquet file to create.
+    extra_meta : `dict`, optional
+        Meta data to save with the table, as for ``write_results_to_files_destructive``.
+    wcs : `astropy.wcs.WCS`, optional
+        The global WCS to attach to each batch's table.
+    mjd_utc_mid : `numpy.ndarray`, optional
+        The midpoint times of the images in UTC MJD.
+    table_meta : `dict`, optional
+        Entries to set directly in each batch's table meta data.
+    drop_columns : `list` of `str`, optional
+        Columns to leave out of the output.
+    overwrite : `bool`
+        Overwrite an existing file. [default: True]
+    temp_dir : `str` or `Path`, optional
+        Where to write the temporary file each batch passes through. Defaults to the
+        output file's directory, so that it is never on a memory-backed ``/tmp``.
+
+    Notes
+    -----
+    Two temporary files are used, ``<filename>.partial`` (the output so far) and
+    ``<stem>.partial-batch<suffix>`` (the batch being added). Their names are fixed,
+    so a run that is killed leaves them behind and the next run writing the same
+    ``filename`` removes them. Two runs must not stream to the same file at once.
+    """
+
+    def __init__(
+        self,
+        filename,
+        extra_meta=None,
+        wcs=None,
+        mjd_utc_mid=None,
+        table_meta=None,
+        drop_columns=None,
+        overwrite=True,
+        temp_dir=None,
+    ):
+        self.filepath = Path(filename)
+        if self.filepath.suffix not in (".parquet", ".parq"):
+            raise ValueError(f"Streaming results require a parquet file. Got '{self.filepath.suffix}'.")
+        if self.filepath.exists() and not overwrite:
+            raise ValueError(f"File {self.filepath} already exists. Not overwriting.")
+        self.extra_meta = {} if extra_meta is None else extra_meta
+        self.wcs = wcs
+        self.mjd_utc_mid = mjd_utc_mid
+        self.table_meta = {} if table_meta is None else table_meta
+        self.drop_columns = [] if drop_columns is None else list(drop_columns)
+        self._empty_template = None
+        self.num_rows = 0
+        self.num_batches = 0
+        self._partial = self.filepath.with_name(self.filepath.name + ".partial")
+        batch_dir = self.filepath.parent if temp_dir is None else Path(temp_dir)
+        self._batch_path = batch_dir / f"{self.filepath.stem}.partial-batch{self.filepath.suffix}"
+        # An empty result file is written whole under this name and renamed. It stays beside the
+        # output, because a rename cannot cross filesystems and temp_dir may be on another one.
+        self._empty_path = self.filepath.with_name(
+            f"{self.filepath.stem}.partial-empty{self.filepath.suffix}"
+        )
+        # Remove anything an earlier, killed run of the same output left behind.
+        self._remove_temporaries()
+        self._writer = None
+        self._schema = None
+        self._closed = False
+
+    def _remove_temporaries(self):
+        self._partial.unlink(missing_ok=True)
+        self._batch_path.unlink(missing_ok=True)
+        self._empty_path.unlink(missing_ok=True)
+
+    def _as_extended(self, results):
+        """Give a batch the column types it would have after ``Results.extend``.
+
+        The in-memory path stacks every batch onto an empty `Results`, and that
+        stack turns the columns the empty table lacks (the per-observation ones)
+        into masked columns. The file records the column types, so do the same
+        stack here.
+        """
+        results.table = vstack([Results().table, results.table])
+        return results
+
+    def _write_single(self, results, path):
+        """Write one Results object with the standard writer and meta data.
+
+        Every batch carries the WCS and meta data, so that each goes through the standard
+        writer unchanged. A batch file is temporary and only the first one's meta data
+        reaches the output, so this costs a few kilobytes per batch while it exists.
+        """
+        if self.wcs is not None:
+            results.wcs = self.wcs
+        for key, val in self.table_meta.items():
+            results.table.meta[key] = val
+        if self.mjd_utc_mid is not None:
+            results.set_mjd_utc_mid(np.array(self.mjd_utc_mid))
+        write_results_to_files_destructive(
+            path,
+            results,
+            extra_meta=copy.deepcopy(self.extra_meta),
+            separate_col_files=None,
+            drop_columns=list(self.drop_columns),
+            overwrite=True,
+        )
+
+    def write(self, results):
+        """Append one batch of results. The batch is modified in place and should be discarded."""
+        import pyarrow.parquet as pq
+
+        if self._closed:
+            raise ValueError("ResultsStreamWriter is closed.")
+        if len(results) == 0:
+            # Keep the first empty batch: if every batch ends up empty, the output must
+            # still have the columns and types of a filtered batch.
+            if self._empty_template is None:
+                self._empty_template = results
+            return
+        try:
+            self._write_single(self._as_extended(results), self._batch_path)
+            arrow_table = pq.read_table(self._batch_path)
+        finally:
+            self._batch_path.unlink(missing_ok=True)
+        if self._writer is None:
+            self._schema = arrow_table.schema
+            self._writer = pq.ParquetWriter(self._partial, self._schema, version="2.4")
+        else:
+            arrow_table = arrow_table.replace_schema_metadata(self._schema.metadata)
+            if not arrow_table.schema.equals(self._schema):
+                raise ValueError("Result batch columns or types changed while streaming results.")
+        self._writer.write_table(arrow_table)
+        self.num_rows += arrow_table.num_rows
+        self.num_batches += 1
+
+    def close(self, empty_results=None):
+        """Finish the file.
+
+        If no rows were written an empty table is still produced: with the columns
+        of a filtered batch when batches were seen but every row was filtered out,
+        and otherwise ``empty_results`` as it is (no candidates at all)."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._writer is not None:
+                self._writer.close()
+                os.replace(self._partial, self.filepath)
+            else:
+                if self._empty_template is not None:
+                    empty_results = self._as_extended(self._empty_template)
+                elif empty_results is None:
+                    empty_results = Results()
+                # Write under a temporary name and rename, so a partial file never has the final name.
+                self._write_single(empty_results, self._empty_path)
+                os.replace(self._empty_path, self.filepath)
+        finally:
+            # After a rename these are already gone; after a failure this drops what was written.
+            self._remove_temporaries()
+        logger.info(f"Streamed {self.num_rows} results in {self.num_batches} batches to {self.filepath}")
+
+    def abort(self):
+        """Drop a partially written file after a failure. Does nothing once closed."""
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._writer is not None:
+                self._writer.close()
+        finally:
+            self._remove_temporaries()
 
 
 def write_results_to_files_destructive(

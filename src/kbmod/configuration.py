@@ -1,5 +1,6 @@
 import copy
 import math
+import re
 from pathlib import Path
 
 from astropy.io import fits
@@ -9,6 +10,22 @@ from yaml import dump, safe_load
 from kbmod.search import Logging
 
 logger = Logging.getLogger(__name__)
+
+# The columns a search can produce when streaming_results is allowed.
+STREAMED_RESULT_COLUMNS = (
+    "x",
+    "y",
+    "vx",
+    "vy",
+    "likelihood",
+    "flux",
+    "obs_count",
+    "obs_valid",
+    "obs_invalid_reason",
+    "psi_curve",
+    "phi_curve",
+    "uuid",
+)
 
 
 class _ParamInfo:
@@ -386,6 +403,31 @@ _SUPPORTED_PARAMS = [
         section="other",
     ),
     _ParamInfo(
+        name="chunked_near_dup",
+        default_value=False,
+        description=(
+            "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
+            "results instead of on a list of every result. Gives the same rows in the same order "
+            "with lower peak host memory, except that results with a NaN likelihood are dropped."
+        ),
+        section="filtering",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
+        name="streaming_results",
+        default_value=False,
+        description=(
+            "If True, write each batch of results to result_filename as it is produced instead of "
+            "building the whole table in memory. Lowers peak host memory. The steps that need the "
+            "whole table are not available, and four of them are on by default, so this also "
+            "requires do_clustering=False, max_results=-1, stamp_type=None and compute_ra_dec=False "
+            "(as well as no coadds, cnn_filter, peak_offset_max, pred_line_cluster or track_filtered, "
+            "a parquet result_filename, and no separate_col_files pattern that matches a result column)."
+        ),
+        section="output",
+        validate_func=lambda x: isinstance(x, bool),
+    ),
+    _ParamInfo(
         name="track_filtered",
         default_value=False,
         description="If True, track the filtered objects in the results table.",
@@ -534,11 +576,63 @@ class SearchConfiguration:
                 return False
 
         # Check the combinations the GPU-resident mode cannot support.
-        for problem in self.gpu_resident_conflicts():
+        # Report every conflict, not only the first.
+        problems = self.gpu_resident_conflicts() + self.streaming_results_conflicts()
+        for problem in problems:
             logger.warning(problem)
+        if problems:
             return False
 
         return True
+
+    def streaming_results_conflicts(self):
+        """List the settings that conflict with ``streaming_results``.
+
+        The mode never holds the full result table, so every step that works
+        on the whole table after the search is rejected instead of skipped.
+
+        Returns
+        -------
+        problems : `list` of `str`
+            A human readable description of each conflict. Empty if there are none.
+        """
+        p = self._params
+        problems = []
+        if not p.get("streaming_results", False):
+            return problems
+        needs_table = {
+            "do_clustering": bool(p.get("do_clustering")),
+            "max_results": p.get("max_results", -1) > -1,  # The runner treats <= -1 as no limit.
+            "coadds": bool(p.get("coadds")),
+            "stamp_type": p.get("stamp_type") is not None,
+            "save_all_stamps": bool(p.get("save_all_stamps")),
+            "cnn_filter": bool(p.get("cnn_filter")),
+            "peak_offset_max": p.get("peak_offset_max") is not None,
+            "pred_line_cluster": bool(p.get("pred_line_cluster")),
+            "compute_ra_dec": bool(p.get("compute_ra_dec")),
+            "track_filtered": bool(p.get("track_filtered")),
+        }
+        for name, active in needs_table.items():
+            if active:
+                problems.append(f"streaming_results does not support {name}={p.get(name)!r}.")
+        # Columns matching separate_col_files would go to their own files, which the
+        # streamed writer does not produce.
+        for pattern in p.get("separate_col_files") or []:
+            try:
+                matched = [col for col in STREAMED_RESULT_COLUMNS if re.fullmatch(pattern, col)]
+            except re.error:
+                problems.append(f"streaming_results cannot interpret separate_col_files pattern {pattern!r}.")
+                continue
+            if matched:
+                problems.append(
+                    f"streaming_results does not support separate_col_files pattern {pattern!r} "
+                    f"(it matches {matched})."
+                )
+        if not p.get("result_filename"):
+            problems.append("streaming_results requires result_filename.")
+        elif not str(p.get("result_filename")).endswith((".parquet", ".parq")):
+            problems.append("streaming_results requires a parquet result_filename.")
+        return problems
 
     def gpu_resident_conflicts(self):
         """List the settings that conflict with ``gpu_resident_psi_phi``.
