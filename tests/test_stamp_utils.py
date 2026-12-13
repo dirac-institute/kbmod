@@ -10,6 +10,7 @@ from kbmod.core.stamp_utils import (
     create_stamps_from_image_stack_xy,
     extract_curve_values,
     extract_stamp,
+    extract_stamp_block,
     extract_stamp_stack,
 )
 from kbmod.fake_data.fake_data_creator import create_fake_times, FakeDataSet
@@ -139,6 +140,98 @@ class test_stamp_utils(unittest.TestCase):
         self.assertEqual(len(stamp_array), 2)
         self.assertAlmostEqual(stamp_array[0][2, 2], 132.0)
         self.assertAlmostEqual(stamp_array[1][2, 2], 254.0)
+
+    def test_extract_stamp_block(self):
+        """Tests that a block of stamps matches the stamps extracted one trajectory at a time."""
+        num_times = 6
+        width = 12
+        height = 10
+        rng = np.random.default_rng(100)
+        data = rng.random((num_times, height, width)).astype(np.float32)
+        data[2, 3:6, 4:8] = np.nan
+
+        # Trajectories in the image, crossing each edge, and completely off the image.
+        times = np.arange(num_times)
+        x_vals = np.array([5 + 0 * times, -3 + 2 * times, 11 - times, 30 + times, 4 + times])
+        y_vals = np.array([5 + 0 * times, 8 - 2 * times, 1 + 2 * times, -20 + times, 4 + times])
+        to_include = rng.random((5, num_times)) > 0.3
+        to_include[4, :] = False
+
+        for imgs in [data, [data[i] for i in range(num_times)]]:
+            block = extract_stamp_block(imgs, x_vals, y_vals, 2)
+            self.assertEqual(block.shape, (5, num_times, 5, 5))
+            self.assertEqual(block.dtype, np.float32)
+            for r in range(5):
+                expected = extract_stamp_stack(data, x_vals[r], y_vals[r], 2)
+                self.assertTrue(np.array_equal(block[r], expected, equal_nan=True))
+
+            # Times that are not included are all NaN.
+            block = extract_stamp_block(imgs, x_vals, y_vals, 2, to_include=to_include)
+            for r in range(5):
+                expected = extract_stamp_stack(data, x_vals[r], y_vals[r], 2)
+                expected[~to_include[r]] = np.nan
+                self.assertTrue(np.array_equal(block[r], expected, equal_nan=True))
+
+        # Integer images are converted so they can hold NaNs.
+        int_data = np.arange(0, num_times * width * height).reshape(num_times, height, width)
+        block = extract_stamp_block(int_data, x_vals, y_vals, 2)
+        for r in range(5):
+            expected = extract_stamp_stack(int_data, x_vals[r], y_vals[r], 2)
+            self.assertTrue(np.array_equal(block[r], expected, equal_nan=True))
+
+        # No trajectories gives an empty block.
+        block = extract_stamp_block(data, np.zeros((0, num_times)), np.zeros((0, num_times)), 2)
+        self.assertEqual(block.shape, (0, num_times, 5, 5))
+
+        # Check that we fail if we use an invalid radius or mismatched shapes.
+        self.assertRaises(ValueError, extract_stamp_block, data, x_vals, y_vals, 0)
+        self.assertRaises(ValueError, extract_stamp_block, data, x_vals[0], y_vals[0], 2)
+        self.assertRaises(ValueError, extract_stamp_block, data, x_vals[:, 1:], y_vals[:, 1:], 2)
+        self.assertRaises(ValueError, extract_stamp_block, data, x_vals, y_vals[1:], 2)
+        self.assertRaises(ValueError, extract_stamp_block, data, x_vals, y_vals, 2, to_include[1:])
+
+    def test_make_coadds_block(self):
+        """Tests that coadding a block matches coadding each of its stacks."""
+        num_res = 7
+        num_times = 10
+        rng = np.random.default_rng(101)
+        sci = rng.normal(10.0, 3.0, (num_res, num_times, 5, 5)).astype(np.float32)
+        var = rng.uniform(0.5, 2.0, (num_res, num_times, 5, 5)).astype(np.float32)
+        sci[rng.random(sci.shape) < 0.2] = np.nan
+        var[rng.random(var.shape) < 0.1] = np.nan
+        var[rng.random(var.shape) < 0.1] = 0.0
+        sci[0, :, 2, 3] = np.nan  # A pixel with no data.
+        sci[1, :, :, :] = np.nan  # A stack with no data.
+        sci[2, 1::2, :, :] = np.nan  # A stack with an odd number of times.
+
+        sum_block = coadd_sum(sci)
+        mean_block = coadd_mean(sci)
+        median_block = coadd_median(sci)
+        weighted_block = coadd_weighted(sci, var)
+        for coadd in [sum_block, mean_block, median_block, weighted_block]:
+            self.assertEqual(coadd.shape, (num_res, 5, 5))
+            self.assertFalse(np.any(np.isnan(coadd)))
+        self.assertEqual(sum_block[0, 2, 3], 0.0)
+        self.assertTrue(np.all(mean_block[1] == 0.0))
+        self.assertTrue(np.all(median_block[1] == 0.0))
+
+        for r in range(num_res):
+            self.assertTrue(np.array_equal(sum_block[r], coadd_sum(sci[r])))
+            self.assertTrue(np.array_equal(mean_block[r], coadd_mean(sci[r])))
+            self.assertTrue(np.array_equal(median_block[r], coadd_median(sci[r])))
+            self.assertTrue(np.array_equal(weighted_block[r], coadd_weighted(sci[r], var[r])))
+
+            # Dropping the stamps without data gives the same result as leaving them as NaN.
+            keep = ~np.all(np.isnan(sci[r]), axis=(1, 2))
+            self.assertTrue(np.array_equal(sum_block[r], coadd_sum(sci[r, keep])))
+            self.assertTrue(np.array_equal(mean_block[r], coadd_mean(sci[r, keep])))
+            self.assertTrue(np.array_equal(median_block[r], coadd_median(sci[r, keep])))
+
+        # The sums match numpy and the sorted median matches torch's nanmedian,
+        # which takes the lower of the two middle values.
+        self.assertTrue(np.allclose(sum_block, np.nansum(sci.astype(np.float64), axis=1)))
+        self.assertTrue(np.array_equal(median_block, coadd_median(sci, device="cpu")))
+        self.assertTrue(np.array_equal(coadd_median(sci[3]), coadd_median(sci[3], device="cpu")))
 
     def test_make_coadds_simple(self):
         # Create an image set with three 3x3 images.

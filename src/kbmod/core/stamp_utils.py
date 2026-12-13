@@ -84,6 +84,62 @@ def extract_stamp_stack(imgs, x_vals, y_vals, radius, to_include=None):
         return _extract_stamp_stack_np(imgs, x_vals, y_vals, radius, mask=time_mask)
 
 
+def extract_stamp_block(imgs, x_vals, y_vals, radius, to_include=None):
+    """Generate the stamps for a batch of trajectories as a single array. The stamps
+    for times that are not used are filled with NaN instead of being dropped, so the
+    block can be passed directly to the coadd functions.
+
+    Parameters
+    ----------
+    imgs : numpy.ndarray or list
+        Either a single T x H x W array of image data or a length T list of H x W arrays
+        of image data, where T is the number of times, H is the image height,
+        and W is the image width.
+    x_vals : np.array
+        The R x T array of x values at the center of the stamps, where R is the
+        number of trajectories.
+    y_vals : np.array
+        The R x T array of y values at the center of the stamps.
+    radius : int
+        The radius of the stamp. Must be >= 1.
+    to_include : numpy.ndarray, optional
+        A R x T array of bools indicating which images to use for each trajectory.
+        If None uses all of images.
+
+    Returns
+    -------
+    stamp_block : numpy.ndarray
+        A R x T x S x S sized array of stamps, where S is the stamp width (2 * radius + 1),
+        with the same data type as the images.
+    """
+    num_times = len(imgs)
+    if radius < 1:
+        raise ValueError("Radius must be at least 1.")
+
+    x_vals = np.asarray(x_vals, dtype=int)
+    y_vals = np.asarray(y_vals, dtype=int)
+    if x_vals.ndim != 2 or x_vals.shape[1] != num_times or x_vals.shape != y_vals.shape:
+        raise ValueError("X and Y values must be R x T arrays, where T is the number of times.")
+
+    if to_include is None:
+        to_include = np.full(x_vals.shape, True)
+    else:
+        to_include = np.asarray(to_include, dtype=bool)
+        if to_include.shape != x_vals.shape:
+            raise ValueError("The time mask must have the same shape as the X and Y values.")
+
+    width = 2 * radius + 1
+    if num_times == 0 or x_vals.shape[0] == 0:
+        return np.empty((x_vals.shape[0], num_times, width, width), dtype=np.float32)
+
+    # Missing data is marked with NaN, so the stamps need a floating point type.
+    if np.asarray(imgs[0]).dtype.kind != "f":
+        imgs = [np.asarray(img, dtype=np.float64) for img in imgs]
+    if isinstance(imgs, list):
+        imgs = typed.List(imgs)
+    return _extract_stamp_block(imgs, x_vals, y_vals, radius, to_include)
+
+
 def extract_curve_values(imgs, x_vals, y_vals):
     """Extract the values at predicted positions from a stack of images. This can
     be used with any type of stacked images (science, variance, psi, phi).
@@ -219,6 +275,7 @@ def _mask_all_nans(stack):
     stack : `numpy.ndarray`
         A T x H x W sized array of data to coadd where T is the number
         of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
 
     Returns
     -------
@@ -226,16 +283,40 @@ def _mask_all_nans(stack):
         A new copy of the input stack with any columns that are all NaNs set to 0.0.
     """
     stack = np.asarray(stack)
-    n_times, height, width = stack.shape
 
     # Find pixels that are NaN at all times.
-    no_pixel_valid = np.all(np.isnan(stack), axis=0)
+    no_pixel_valid = np.all(np.isnan(stack), axis=-3, keepdims=True)
     if np.any(no_pixel_valid):
-        pixel_mask = np.tile(no_pixel_valid.flatten(), n_times).reshape(n_times, height, width)
-
         stack = stack.copy()
-        stack[pixel_mask] = 0.0
+        stack[np.broadcast_to(no_pixel_valid, stack.shape)] = 0.0
     return stack
+
+
+def _sum_valid(stack):
+    """Compute the sum and the count of the non-NaN values at each pixel.
+
+    Parameters
+    ----------
+    stack : `numpy.ndarray`
+        A T x H x W sized array of data to coadd where T is the number
+        of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
+
+    Returns
+    -------
+    total : `numpy.ndarray`
+        A H x W sized array of the sums (R x H x W for a block).
+    num_valid : `numpy.ndarray`
+        An array of the number of values in each sum with the same shape as ``total``.
+    """
+    stack = np.ascontiguousarray(stack)
+    if stack.dtype.kind != "f":
+        stack = stack.astype(np.float64)
+    out_shape = stack.shape[:-3] + stack.shape[-2:]
+
+    num_stacks = int(np.prod(stack.shape[:-3]))
+    total, num_valid = _sum_valid_block(stack.reshape((num_stacks,) + stack.shape[-3:]))
+    return total.reshape(out_shape), num_valid.reshape(out_shape)
 
 
 def coadd_sum(stack):
@@ -246,13 +327,15 @@ def coadd_sum(stack):
     stack : `numpy.ndarray`
         A T x H x W sized array of data to coadd where T is the number
         of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
 
     Returns
     -------
     coadd : `numpy.ndarray`
-        A H x W sized array of the coadded stamp.
+        A H x W sized array of the coadded stamp (R x H x W for a block).
     """
-    return np.nansum(stack, axis=0)
+    total, _ = _sum_valid(stack)
+    return total
 
 
 def coadd_mean(stack):
@@ -263,16 +346,16 @@ def coadd_mean(stack):
     stack : `numpy.ndarray`
         A T x H x W sized array of data to coadd where T is the number
         of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
 
     Returns
     -------
     coadd : `numpy.ndarray`
-        A H x W sized array of the coadded stamp.
+        A H x W sized array of the coadded stamp (R x H x W for a block).
     """
-    if stack.shape[0] == 0:
-        return np.zeros((stack.shape[1], stack.shape[2]), dtype=stack.dtype)
-    stack = _mask_all_nans(stack)
-    return np.nanmean(stack, axis=0)
+    # A pixel with no valid values has a sum of zero, so dividing by one leaves it at zero.
+    total, num_valid = _sum_valid(stack)
+    return total / np.maximum(num_valid, 1)
 
 
 def coadd_median(stack, device=None):
@@ -283,22 +366,34 @@ def coadd_median(stack, device=None):
     stack : `numpy.ndarray`
         A T x H x W sized array of data to coadd where T is the number
         of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
     device : `torch.device`, optional
-        The device to use for the convolution.
-        If None, the default device is used.
+        The device to use for the computation. If None, uses the GPU when
+        one is available and a sort on the CPU otherwise.
 
     Returns
     -------
     coadd : `numpy.ndarray`
-        A H x W sized array of the coadded stamp.
+        A H x W sized array of the coadded stamp (R x H x W for a block).
     """
-    if stack.shape[0] == 0:
-        return np.zeros((stack.shape[1], stack.shape[2]), dtype=stack.dtype)
+    stack = np.asarray(stack)
+    if stack.shape[-3] == 0:
+        return np.zeros(stack.shape[:-3] + stack.shape[-2:], dtype=stack.dtype)
+    if device is None and torch.cuda.is_available():
+        device = "cuda"
+
     if device is None:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        # The sort puts the NaNs last, so the lower of the two middle values (matching
+        # torch.nanmedian) sits at index (num_valid - 1) // 2.
+        num_valid = np.count_nonzero(~np.isnan(stack), axis=-3, keepdims=True)
+        ordered = np.sort(stack, axis=-3)
+        coadd = np.take_along_axis(ordered, np.maximum(num_valid - 1, 0) // 2, axis=-3)
+        coadd = np.squeeze(coadd, axis=-3)
+        coadd[np.isnan(coadd)] = 0.0
+        return coadd
 
     stack_tensor = torch.tensor(stack, device=device)
-    coadd_tensor, _ = torch.nanmedian(stack_tensor, dim=0)
+    coadd_tensor, _ = torch.nanmedian(stack_tensor, dim=-3)
     coadd_tensor[torch.isnan(coadd_tensor)] = 0.0
     return coadd_tensor.cpu().numpy()
 
@@ -311,33 +406,34 @@ def coadd_weighted(stack, var_stack):
     stack : `numpy.ndarray`
         A T x H x W sized array of data to coadd where T is the number
         of times, H is the image height, and W is the image width.
+        Can also be a R x T x H x W sized block with one stack per trajectory.
     var_stack : `numpy.ndarray`
-        A T x H x W sized array of variance values corresponding to the
-        science stack.
+        An array of variance values corresponding to the science stack
+        with the same shape.
 
     Returns
     -------
     coadd : `numpy.ndarray`
-        A H x W sized array of the coadded stamp.
+        A H x W sized array of the coadded stamp (R x H x W for a block).
     """
     stack = _mask_all_nans(stack)
+    var_stack = np.asarray(var_stack)
 
     # Compute the pixels that are valid to use in the variance weighted computation.
     pix_valid = ~(np.isnan(stack) | np.isnan(var_stack) | (var_stack == 0.0))
 
     # Compute the weighted science values and the weights.
-    n_times, height, width = stack.shape
-    weights = np.zeros((n_times, height, width))
-    weights[pix_valid] = 1.0 / var_stack[pix_valid]
+    weights = np.zeros(stack.shape)
+    np.divide(1.0, var_stack, out=weights, where=pix_valid, dtype=np.float64)
 
     # Compute the variance weighted values of the science pixels.
-    weighted_sci = np.zeros((n_times, height, width))
-    weighted_sci[pix_valid] = stack[pix_valid] * weights[pix_valid]
-    weighted_sum = np.sum(weighted_sci, axis=0)
+    weighted_sci = np.zeros(stack.shape)
+    np.multiply(stack, weights, out=weighted_sci, where=pix_valid, dtype=np.float64)
+    weighted_sum = np.sum(weighted_sci, axis=-3)
 
     # Compute the scaling factor (sum of the weights) for each pixel.
     # If a pixel has no data, then use a large scaling factor to avoid divide by zero.
-    sum_of_weights = np.sum(weights, axis=0)
+    sum_of_weights = np.sum(weights, axis=-3)
     sum_of_weights[sum_of_weights == 0.0] = 1e24
 
     return weighted_sum / sum_of_weights
@@ -472,6 +568,95 @@ def _extract_stamp_stack_list(imgs, x_vals, y_vals, radius, mask=None):
         if mask is None or mask[idx]:
             stamp_stack.append(extract_stamp(imgs[idx], x_vals[idx], y_vals[idx], radius))
     return list(stamp_stack)
+
+
+@jit(nopython=True)
+def _extract_stamp_block(imgs, x_vals, y_vals, radius, mask):
+    """Generate a R x T x S x S sized array of stamps where R is the number of
+    trajectories, T is the number of times, and S is the stamp width (2 * radius + 1).
+
+    Parameters
+    ----------
+    imgs : numpy.ndarray or list of numpy.ndarray
+        Either a single T x H x W array of image data or a list of T arrays H x W
+        of image data, where T is the number of times, H is the image height,
+        and W is the image width.
+    x_vals : np.array of int
+        The R x T array of x values at the center of the stamps.
+    y_vals : np.array of int
+        The R x T array of y values at the center of the stamps.
+    radius : int
+        The radius of the stamp. Must be >= 1.
+    mask : numpy.ndarray
+        A R x T array of bools indicating which images to use for each trajectory.
+
+    Returns
+    -------
+    block : numpy.ndarray
+        A R x T x S x S sized array with NaNs anywhere there is no data
+        or the image is not used.
+    """
+    num_res, num_times = x_vals.shape
+    width = 2 * radius + 1
+    block = np.empty((num_res, num_times, width, width), dtype=imgs[0].dtype)
+
+    for r_idx in range(num_res):
+        for t_idx in range(num_times):
+            img = imgs[t_idx]
+
+            # Compute the bounds of the stamp that overlap the image [x_s, x_e) and [y_s, y_e).
+            x_img = x_vals[r_idx, t_idx] - radius
+            y_img = y_vals[r_idx, t_idx] - radius
+            x_s = max(0, -x_img)
+            x_e = min(width, img.shape[1] - x_img)
+            y_s = max(0, -y_img)
+            y_e = min(width, img.shape[0] - y_img)
+
+            if not mask[r_idx, t_idx] or x_s >= x_e or y_s >= y_e:
+                block[r_idx, t_idx] = np.nan
+                continue
+            if x_s > 0 or x_e < width or y_s > 0 or y_e < width:
+                block[r_idx, t_idx] = np.nan
+
+            # Copy each row through 1-d views so the inner loop compiles to a block copy.
+            for dy in range(y_s, y_e):
+                src = img[y_img + dy, x_img + x_s : x_img + x_e]
+                dst = block[r_idx, t_idx, dy, x_s:x_e]
+                for dx in range(x_e - x_s):
+                    dst[dx] = src[dx]
+    return block
+
+
+@jit(nopython=True)
+def _sum_valid_block(block):
+    """Sum the non-NaN values over the times of each stack in a block.
+
+    Parameters
+    ----------
+    block : numpy.ndarray
+        A R x T x H x W array of data, where R is the number of stacks,
+        T is the number of times, H is the image height, and W is the image width.
+
+    Returns
+    -------
+    total : numpy.ndarray
+        A R x H x W array with the sum of the non-NaN values at each pixel.
+    num_valid : numpy.ndarray
+        A R x H x W array with the number of non-NaN values at each pixel.
+    """
+    num_res, num_times, height, width = block.shape
+    total = np.zeros((num_res, height, width))
+    num_valid = np.zeros((num_res, height, width), dtype=np.int64)
+
+    for r_idx in range(num_res):
+        for t_idx in range(num_times):
+            for y in range(height):
+                for x in range(width):
+                    val = block[r_idx, t_idx, y, x]
+                    if not np.isnan(val):
+                        total[r_idx, y, x] += val
+                        num_valid[r_idx, y, x] += 1
+    return total, num_valid
 
 
 @jit(nopython=True)
