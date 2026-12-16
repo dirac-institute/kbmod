@@ -1,6 +1,9 @@
 #ifndef KBMODSEARCH_H_
 #define KBMODSEARCH_H_
 
+#include <atomic>
+#include <memory>
+
 #include "logging.h"
 #include "common.h"
 #include "cpu_search_algorithms.h"
@@ -32,6 +35,7 @@ public:
     // call returns. The PSF kernel is small and is converted if needed, as it is by the
     // constructor that takes every image.
     uint64_t append_layer(Image& sci, Image& var, Image& psf);
+    std::shared_ptr<std::atomic<int>> get_result_view_counter() { return result_views; }
     void finalize_layers(std::vector<double>& zeroed_times);
     bool gpu_resident() const { return psi_phi_array.is_device_only(); }
     bool layers_finalized() const { return psi_phi_ready; }
@@ -95,6 +99,11 @@ protected:
     std::vector<float> layer_buffer;  // One interleaved psi/phi layer, reused during the build.
     void assert_psi_phi_ready() const;
     PsiPhiArray psi_phi_array;
+
+    // The number of live numpy views of the result buffer. The results cannot be
+    // resized, replaced or re-sorted while it is non-zero.
+    std::shared_ptr<std::atomic<int>> result_views = std::make_shared<std::atomic<int>>(0);
+    void assert_no_result_views() const;
 
     // Results from the grid search.
     TrajectoryList results;

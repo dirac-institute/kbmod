@@ -49,6 +49,14 @@ Configuration Parameters
 |                        |                             | mapping filter names to a magnitude    |
 |                        |                             | color scaling factor.                  |
 +------------------------+-----------------------------+----------------------------------------+
+| ``chunked_near_dup``   | False                       | If True, run the near-duplicate        |
+|                        |                             | prefilter (``near_dup_thresh``) on     |
+|                        |                             | columns of the raw results instead of  |
+|                        |                             | on a list of every result. Gives the   |
+|                        |                             | same rows in the same order with lower |
+|                        |                             | peak host memory, except that results  |
+|                        |                             | with a NaN likelihood are dropped.     |
++------------------------+-----------------------------+----------------------------------------+
 | ``clip_negative``      | False                       | An option used with sigmaG filtering,  |
 |                        |                             | remove all negative values prior to    |
 |                        |                             | computing the percentiles.             |
@@ -193,6 +201,21 @@ Configuration Parameters
 |                        |                             | * ``mean`` - Per pixel mean            |
 |                        |                             | * ``weighted`` - Per pixel mean        |
 |                        |                             | weighted by 1.0 / variance.            |
++------------------------+-----------------------------+----------------------------------------+
+| ``streaming_results``  | False                       | If True, write each batch of results   |
+|                        |                             | to ``result_filename`` as it is        |
+|                        |                             | produced instead of building the whole |
+|                        |                             | table in memory. Requires              |
+|                        |                             | ``do_clustering: false``,              |
+|                        |                             | ``max_results: -1``,                   |
+|                        |                             | ``stamp_type: null`` and               |
+|                        |                             | ``compute_ra_dec: false``              |
+|                        |                             | (all four differ from the defaults),   |
+|                        |                             | no coadds or stamp filters, and a      |
+|                        |                             | parquet ``result_filename``. The       |
+|                        |                             | search then returns an empty table,    |
+|                        |                             | with the row count on disk in its      |
+|                        |                             | ``streamed_rows`` meta data.           |
 +------------------------+-----------------------------+----------------------------------------+
 | ``track_filtered``     | False                       | A Boolean indicating whether to track  |
 |                        |                             | the filtered trajectories. Warning     |
