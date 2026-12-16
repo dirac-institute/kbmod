@@ -125,11 +125,18 @@ class test_trajectory_grid_filter_columns(unittest.TestCase):
             for i in range(len(x))
         ]
         _, expected = apply_trajectory_grid_filter(trjs, bin_width, max_dt)
+        expected = [int(i) for i in expected]
         found = apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt)
-        self.assertEqual(found.tolist(), [int(i) for i in expected])
+        # The same rows are kept, and they come back in their original order.
+        self.assertEqual(found.tolist(), sorted(expected))
+        if np.all(lh[:-1] >= lh[1:]):
+            # On rows sorted by falling likelihood, as a search leaves them, that is
+            # also the order of the list-based filter.
+            self.assertEqual(found.tolist(), expected)
 
     def test_matches_grid_filter(self):
-        """The column filter keeps the same rows in the same order as the list-based one."""
+        """The column filter keeps the same rows as the list-based one, and in the same
+        order when the rows are sorted by likelihood."""
         rng = np.random.default_rng(101)
         num = 6000
         for bin_width, max_dt, sort_desc in [

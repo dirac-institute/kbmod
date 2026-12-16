@@ -210,10 +210,11 @@ def apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt):
     ``TrajectoryClusterGrid``, and the one with the highest likelihood in each bin
     is kept. No per-trajectory Python object is created.
 
-    Trajectories with a NaN likelihood are dropped. Apart from that, this gives the same
-    rows in the same order as ``apply_trajectory_grid_filter`` on the equivalent list of
-    trajectories: when several rows of a bin share its highest likelihood the earliest
-    one is kept, and bins are returned in order of first appearance.
+    Trajectories with a NaN likelihood are dropped. Apart from that, this keeps the same
+    rows as ``apply_trajectory_grid_filter`` on the equivalent list of trajectories (when
+    several rows of a bin share its highest likelihood the earliest one is kept). The kept
+    rows are returned in their original order, so trajectories that were sorted by
+    likelihood stay sorted.
 
     Parameters
     ----------
@@ -231,7 +232,7 @@ def apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt):
     Returns
     -------
     indices : `numpy.ndarray`
-        The indices of the kept trajectories.
+        The indices of the kept trajectories, in increasing order.
     """
     if bin_width < 1 or not np.isfinite(bin_width):
         raise ValueError(f"Bin width must be at least 1. Got {bin_width}.")
@@ -277,8 +278,6 @@ def apply_trajectory_grid_filter_columns(x, y, vx, vy, lh, bin_width, max_dt):
     starts = np.flatnonzero(new_bin)
     del new_bin
 
-    kept = order[starts]  # The row kept for each bin.
-    first_seen = np.minimum.reduceat(order, starts)  # The earliest row of each bin.
-    # Return the bins in the order their first row appeared, as the list-based filter does.
-    kept = kept[np.argsort(first_seen, kind="stable")].astype(np.int64)
+    # Keep the first row of each bin, and return the kept rows in their original order.
+    kept = np.sort(order[starts]).astype(np.int64)
     return kept if valid is None else valid[kept]

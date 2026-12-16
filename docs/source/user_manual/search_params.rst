@@ -49,14 +49,6 @@ Configuration Parameters
 |                        |                             | mapping filter names to a magnitude    |
 |                        |                             | color scaling factor.                  |
 +------------------------+-----------------------------+----------------------------------------+
-| ``chunked_near_dup``   | False                       | If True, run the near-duplicate        |
-|                        |                             | prefilter (``near_dup_thresh``) on     |
-|                        |                             | columns of the raw results instead of  |
-|                        |                             | on a list of every result. Gives the   |
-|                        |                             | same rows in the same order with lower |
-|                        |                             | peak host memory, except that results  |
-|                        |                             | with a NaN likelihood are dropped.     |
-+------------------------+-----------------------------+----------------------------------------+
 | ``clip_negative``      | False                       | An option used with sigmaG filtering,  |
 |                        |                             | remove all negative values prior to    |
 |                        |                             | computing the percentiles.             |
@@ -139,7 +131,9 @@ Configuration Parameters
 +------------------------+-----------------------------+----------------------------------------+
 | ``near_dup_thresh``    | 10                          | The grid size (in pixels) for near     |
 |                        |                             | duplicate pre-filtering. Use ``None``  |
-|                        |                             | to skip this filtering step.           |
+|                        |                             | to skip this filtering step. Results   |
+|                        |                             | with a NaN likelihood are dropped by   |
+|                        |                             | this filter.                           |
 +------------------------+-----------------------------+----------------------------------------+
 | ``nightly_coadds``     | False                       | Generate a coadd for each calendar     |
 |                        |                             | date.                                  |
