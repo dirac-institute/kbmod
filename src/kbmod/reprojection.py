@@ -893,7 +893,6 @@ def _write_images_to_shard(
     sci_hdu.header["NIND"] = n_indices
     for j in range(n_indices):
         sci_hdu.header[f"IND_{j}"] = indices[j]
-    sub_hdul.append(sci_hdu)
 
     # Write out the file.
     sub_hdul.writeto(os.path.join(directory, f"{obstime_index}_{filename}"))

@@ -1,4 +1,7 @@
 import unittest
+from pathlib import Path
+from astropy.io import fits
+from astropy.wcs import WCS
 import numpy as np
 from utils.utils_for_tests import get_absolute_data_path
 import tempfile
@@ -26,6 +29,75 @@ class test_reprojection(unittest.TestCase):
         self.num_org_images = len(self.test_wunit.im_stack)
         self.data_locs = [f"test_data_loc_{i}" for i in range(self.num_org_images)]
         self.test_wunit.org_img_meta["data_loc"] = self.data_locs
+
+    def test_shard_layout_and_legacy_reads(self):
+        # The small tiled fixture has four inputs, including two at the same time.
+        times, groups = self.test_wunit.get_unique_obstimes_and_indices()
+        self.assertEqual(list(groups[2]), [2, 3])
+        for parallel, lazy in [(False, False), (True, False), (True, True)]:
+            with self.subTest(parallel=parallel, lazy=lazy), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                source = self.test_wunit
+                if lazy:
+                    source.to_sharded_fits("input", directory)
+                    source = WorkUnit.from_sharded_fits("input", directory, lazy=True)
+                reproject_work_unit(
+                    source,
+                    self.common_wcs,
+                    parallelize=parallel,
+                    max_parallel_processes=2,
+                    write_output=True,
+                    directory=directory,
+                    filename="new",
+                    show_progress=False,
+                )
+                (root / "old").write_bytes((root / "new").read_bytes())
+                for i, indices in enumerate(groups):
+                    shard = root / f"{i}_new"
+                    with fits.open(shard) as hdus:
+                        names = [f"SCI_{i}", f"VAR_{i}", f"MSK_{i}", f"PSF_{i}"]
+                        self.assertIsInstance(hdus[0], fits.PrimaryHDU)
+                        # Older Astropy writes an empty primary before the compressed SCI.
+                        first = int(hdus[0].header["NAXIS"] == 0)
+                        if first:
+                            names.insert(0, "PRIMARY")
+                            self.assertIsInstance(hdus[1], fits.CompImageHDU)
+                        self.assertEqual([hdu.name for hdu in hdus], names)
+                        header = hdus[first].header
+                        self.assertEqual(header["NIND"], len(indices))
+                        self.assertEqual([header[f"IND_{j}"] for j in range(len(indices))], list(indices))
+                        for hdu in hdus[first : first + 3]:
+                            self.assertEqual(hdu.header["MJD"], times[i])
+                            self.assertTrue(WCS(hdu.header).wcs.compare(self.common_wcs.wcs, tolerance=1e-9))
+                        np.testing.assert_array_equal(
+                            hdus[first + 3].data, self.test_wunit.im_stack.psfs[indices[0]]
+                        )
+                        # Reproduce the old trailing SCI without requantizing any pixels.
+                        legacy = root / f"{i}_old"
+                        data = shard.read_bytes()
+                        if first:
+                            extension = data[hdus.fileinfo(1)["hdrLoc"] : hdus.fileinfo(2)["hdrLoc"]]
+                            legacy.write_bytes(data + extension)
+                        else:
+                            legacy.write_bytes(data)
+                            fits.append(legacy, hdus[0].data, header=header.copy())
+
+                expected = WorkUnit.from_sharded_fits("new", directory)
+                for name, lazy_read in [("new", True), ("old", False), ("old", True)]:
+                    actual = WorkUnit.from_sharded_fits(name, directory, lazy=lazy_read)
+                    if lazy_read:
+                        actual.load_images()
+                    self.assertEqual(actual._per_image_indices, [list(g) for g in groups])
+                    self.assertTrue(actual.reprojected)
+                    self.assertTrue(actual.wcs.wcs.compare(expected.wcs.wcs))
+                    np.testing.assert_array_equal(actual.get_constituent_meta("data_loc"), self.data_locs)
+                    np.testing.assert_array_equal(actual.im_stack.times, times)
+                    for i in range(len(times)):
+                        a, b = actual.im_stack, expected.im_stack
+                        np.testing.assert_array_equal(a.sci[i], b.sci[i])
+                        np.testing.assert_array_equal(a.var[i], b.var[i])
+                        np.testing.assert_array_equal(a.get_mask(i), b.get_mask(i))
+                        np.testing.assert_array_equal(a.psfs[i], b.psfs[i])
 
     def test_reproject(self):
         # test exception conditions
