@@ -55,19 +55,31 @@ class test_reprojection(unittest.TestCase):
                     shard = root / f"{i}_new"
                     with fits.open(shard) as hdus:
                         names = [f"SCI_{i}", f"VAR_{i}", f"MSK_{i}", f"PSF_{i}"]
-                        self.assertEqual([hdu.name for hdu in hdus], names)
                         self.assertIsInstance(hdus[0], fits.PrimaryHDU)
-                        header = hdus[0].header
+                        # Older Astropy writes an empty primary before the compressed SCI.
+                        first = int(hdus[0].header["NAXIS"] == 0)
+                        if first:
+                            names.insert(0, "PRIMARY")
+                            self.assertIsInstance(hdus[1], fits.CompImageHDU)
+                        self.assertEqual([hdu.name for hdu in hdus], names)
+                        header = hdus[first].header
                         self.assertEqual(header["NIND"], len(indices))
                         self.assertEqual([header[f"IND_{j}"] for j in range(len(indices))], list(indices))
-                        for hdu in hdus[:3]:
+                        for hdu in hdus[first : first + 3]:
                             self.assertEqual(hdu.header["MJD"], times[i])
                             self.assertTrue(WCS(hdu.header).wcs.compare(self.common_wcs.wcs, tolerance=1e-9))
-                        np.testing.assert_array_equal(hdus[3].data, self.test_wunit.im_stack.psfs[indices[0]])
+                        np.testing.assert_array_equal(
+                            hdus[first + 3].data, self.test_wunit.im_stack.psfs[indices[0]]
+                        )
                         # Reproduce the old trailing SCI without requantizing any pixels.
                         legacy = root / f"{i}_old"
-                        legacy.write_bytes(shard.read_bytes())
-                        fits.append(legacy, hdus[0].data, header=header.copy())
+                        data = shard.read_bytes()
+                        if first:
+                            extension = data[hdus.fileinfo(1)["hdrLoc"] : hdus.fileinfo(2)["hdrLoc"]]
+                            legacy.write_bytes(data + extension)
+                        else:
+                            legacy.write_bytes(data)
+                            fits.append(legacy, hdus[0].data, header=header.copy())
 
                 expected = WorkUnit.from_sharded_fits("new", directory)
                 for name, lazy_read in [("new", True), ("old", False), ("old", True)]:
