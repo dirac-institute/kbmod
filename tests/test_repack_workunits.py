@@ -21,6 +21,34 @@ def records(path):
     return [json.loads(line) for line in path.read_text().splitlines()]
 
 
+def write_legacy_shard(path):
+    """Build the specific primary-SCI fixture even on Astropy with an empty primary."""
+    with fits.open(path) as hdus:
+        if hdus[0].header["NAXIS"] == 0:
+
+            def header(hdu):
+                # Older CompImageHDU can repeat EXTNAME when the name is assigned.
+                hdr = hdu.header.copy()
+                del hdr["EXTNAME"]
+                hdr["EXTNAME"] = hdu.name
+                return hdr
+
+            science = fits.PrimaryHDU(hdus[1].data.astype("f4"), header=header(hdus[1]))
+            var = fits.CompImageHDU(
+                hdus[2].data.astype("f4"),
+                header=header(hdus[2]),
+                compression_type="RICE_1",
+                quantize_level=-0.01,
+            )
+            compact = fits.HDUList([science, var, hdus[3].copy(), hdus[4].copy()])
+        else:
+            compact = None
+    if compact is not None:
+        compact.writeto(path, overwrite=True)
+    with fits.open(path) as hdus:
+        fits.append(path, hdus[0].data, header=hdus[0].header.copy())
+
+
 class TestRepack(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -32,8 +60,7 @@ class TestRepack(unittest.TestCase):
         wu.to_sharded_fits("head", str(cls.fixture))
         # Generate the historical layout even after the reprojection writer is fixed.
         for path in cls.fixture.glob("*_head"):
-            with fits.open(path) as hdus:
-                fits.append(path, hdus[0].data, header=hdus[0].header.copy())
+            write_legacy_shard(path)
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
