@@ -32,7 +32,8 @@ classifiers = [
 ]
 dynamic = ["version"]
 dependencies = [
-    "astropy>=5.3",
+    # Astropy < 7 keeps the shard science layer as a RICE-quantized (lossy) extension; >= 7 stores it exactly.
+    "astropy>=7.0",
     "h5py",
     "joblib>=1.4",
     "jplephem",
