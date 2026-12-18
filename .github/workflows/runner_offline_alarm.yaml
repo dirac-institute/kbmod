@@ -1,0 +1,85 @@
+name: Self-hosted runner offline alarm
+# Every KBMOD test/docs/canary job needs the self-hosted runner on bendis.
+# When that machine reboots or the runner dies, jobs sit in the queue silently
+# until GitHub cancels them at 24h, and after 14 days offline GitHub deletes
+# the runner registration outright. This job runs on GitHub-hosted machines
+# and opens an issue when runs have been queued too long, then closes it when
+# the queue drains.
+#
+# It needs no extra secrets: the default token can read runs and write issues,
+# but it cannot read the runners API (that needs admin), so the signal is
+# "something has waited > STALE_HOURS for a runner, and no self-hosted job has
+# started in that time either".
+on:
+  workflow_dispatch:
+  schedule:
+    # every 2 hours; the daily canary (08:00 UTC) guarantees something queues each day
+    - cron: '17 */2 * * *'
+
+permissions:
+  actions: read
+  issues: write
+
+concurrency:
+  group: runner-offline-alarm
+  cancel-in-progress: false
+
+env:
+  STALE_HOURS: "6"
+  ISSUE_TITLE: "Self-hosted CI runner appears to be offline"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Look for stale queued runs and open/close the alarm issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          cutoff=$(( now - STALE_HOURS * 3600 ))
+
+          # startedAt (not createdAt) so that a re-run counts from its new attempt.
+          stale=$(gh run list --status queued --limit 100 \
+                    --json databaseId,workflowName,headBranch,startedAt,url \
+            | jq --argjson cutoff "$cutoff" --arg self "${{ github.workflow }}" '
+                [ .[] | select(.workflowName != $self)
+                      | select((.startedAt | fromdate) < $cutoff) ]')
+          n=$(jq length <<<"$stale")
+          echo "stale queued runs (> ${STALE_HOURS}h): $n"
+
+          # A busy runner working through a backlog is not an outage: if any
+          # self-hosted job started within the window, the runner is alive.
+          alive=0
+          for id in $(gh run list --limit 40 --json databaseId,updatedAt \
+                        --jq ".[] | select((.updatedAt | fromdate) > $cutoff) | .databaseId"); do
+            if gh api "repos/$GH_REPO/actions/runs/$id/jobs" --jq \
+                 "any(.jobs[]; (.labels | index(\"self-hosted\")) and .started_at != null
+                               and (.started_at | fromdate) > $cutoff and (.started_at | fromdate) <= $now)" | grep -q true; then
+              alive=1; break
+            fi
+          done
+          echo "self-hosted job started within window: $alive"
+          if [ "$alive" = 1 ]; then n=0; fi
+
+          issue=$(gh issue list --state open --search "in:title \"$ISSUE_TITLE\"" \
+                    --json number,title --jq "[.[] | select(.title == \"$ISSUE_TITLE\")][0].number // empty")
+
+          if [ "$n" -gt 0 ]; then
+            if [ -n "$issue" ]; then
+              echo "alarm already open: #$issue"
+              exit 0
+            fi
+            oldest=$(jq -r 'min_by(.startedAt).startedAt' <<<"$stale")
+            list=$(jq -r '.[:15][] | "- [\(.workflowName) on `\(.headBranch)`](\(.url)), queued since \(.startedAt)"' <<<"$stale")
+            body=$(printf '%s\n\n%s\n\n%s\n\n%s\n' \
+              "**$n workflow run(s) have been queued for more than ${STALE_HOURS} hours** (oldest: $oldest). The self-hosted runner on bendis is most likely offline, usually because the machine rebooted." \
+              "$list" \
+              "Restore it soon: queued jobs are cancelled at 24 h, and **GitHub deletes the runner registration after 14 days offline**, which then needs re-registering. Check Settings, Actions, Runners, then the restore procedure for the bendis runner." \
+              "_Opened automatically by \`runner_offline_alarm.yaml\`; it closes itself once the queue drains._")
+            gh issue create --title "$ISSUE_TITLE" --body "$body"
+          elif [ -n "$issue" ]; then
+            gh issue close "$issue" --comment "No runs have been queued for more than ${STALE_HOURS} h, so the runner looks healthy again. Closing automatically."
+          fi
