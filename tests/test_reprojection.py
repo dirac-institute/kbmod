@@ -4,6 +4,7 @@ from astropy.io import fits
 from astropy.wcs import WCS
 import numpy as np
 from utils.utils_for_tests import get_absolute_data_path
+import io
 import tempfile
 from astropy.coordinates import EarthLocation
 
@@ -54,32 +55,37 @@ class test_reprojection(unittest.TestCase):
                 for i, indices in enumerate(groups):
                     shard = root / f"{i}_new"
                     with fits.open(shard) as hdus:
-                        names = [f"SCI_{i}", f"VAR_{i}", f"MSK_{i}", f"PSF_{i}"]
-                        self.assertIsInstance(hdus[0], fits.PrimaryHDU)
-                        # Older Astropy writes an empty primary before the compressed SCI.
-                        first = int(hdus[0].header["NAXIS"] == 0)
-                        if first:
-                            names.insert(0, "PRIMARY")
-                            self.assertIsInstance(hdus[1], fits.CompImageHDU)
+                        # Every Astropy version gives an empty primary, then compressed SCI and VAR.
+                        names = ["PRIMARY", f"SCI_{i}", f"VAR_{i}", f"MSK_{i}", f"PSF_{i}"]
                         self.assertEqual([hdu.name for hdu in hdus], names)
-                        header = hdus[first].header
+                        self.assertEqual(hdus[0].header["NAXIS"], 0)
+                        self.assertIsInstance(hdus[1], fits.CompImageHDU)
+                        self.assertIsInstance(hdus[2], fits.CompImageHDU)
+                        header = hdus[1].header
                         self.assertEqual(header["NIND"], len(indices))
                         self.assertEqual([header[f"IND_{j}"] for j in range(len(indices))], list(indices))
-                        for hdu in hdus[first : first + 3]:
+                        for hdu in hdus[1:4]:
                             self.assertEqual(hdu.header["MJD"], times[i])
                             self.assertTrue(WCS(hdu.header).wcs.compare(self.common_wcs.wcs, tolerance=1e-9))
-                        np.testing.assert_array_equal(
-                            hdus[first + 3].data, self.test_wunit.im_stack.psfs[indices[0]]
-                        )
-                        # Reproduce the old trailing SCI without requantizing any pixels.
+                        np.testing.assert_array_equal(hdus[4].data, self.test_wunit.im_stack.psfs[indices[0]])
+
+                        # Rebuild the layout Astropy >= 7 used to write: an uncompressed SCI
+                        # primary and, before the duplicate was removed, a second SCI at the end.
+                        # The other layers are copied as bytes so no pixel is requantized.
+                        science = header.copy()
+                        science.remove("EXTNAME", ignore_missing=True, remove_all=True)
+                        science["EXTNAME"] = f"SCI_{i}"
+                        primary = io.BytesIO()
+                        fits.PrimaryHDU(hdus[1].data, header=science).writeto(primary)
                         legacy = root / f"{i}_old"
-                        data = shard.read_bytes()
-                        if first:
-                            extension = data[hdus.fileinfo(1)["hdrLoc"] : hdus.fileinfo(2)["hdrLoc"]]
-                            legacy.write_bytes(data + extension)
-                        else:
-                            legacy.write_bytes(data)
-                            fits.append(legacy, hdus[0].data, header=header.copy())
+                        # Astropy 7.0.0 cannot give file offsets for a compressed image HDU.
+                        with fits.open(shard, disable_image_compression=True) as raw:
+                            offset = raw.fileinfo(2)["hdrLoc"]
+                        legacy.write_bytes(primary.getvalue() + shard.read_bytes()[offset:])
+                        fits.append(legacy, hdus[1].data, header=science)
+                    with fits.open(legacy) as hdus:
+                        self.assertEqual([hdu.name for hdu in hdus], names[1:] + names[1:2])
+                        self.assertNotIsInstance(hdus[0], fits.CompImageHDU)
 
                 expected = WorkUnit.from_sharded_fits("new", directory)
                 for name, lazy_read in [("new", True), ("old", False), ("old", True)]:

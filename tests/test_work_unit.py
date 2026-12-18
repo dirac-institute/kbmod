@@ -1,3 +1,4 @@
+from astropy.io import fits
 from astropy.table import Table, vstack
 from astropy.wcs import WCS
 from astropy.coordinates import EarthLocation, SkyCoord
@@ -336,6 +337,14 @@ class test_work_unit(unittest.TestCase):
             )
             work.to_sharded_fits("test_workunit.fits", dir_name)
             self.assertTrue(Path(file_path).is_file())
+
+            # Each shard has an empty primary followed by compressed science and variance
+            # layers, whichever Astropy version wrote it.
+            with fits.open(os.path.join(dir_name, "0_test_workunit.fits")) as hdul:
+                self.assertEqual([hdu.name for hdu in hdul], ["PRIMARY", "SCI_0", "VAR_0", "MSK_0", "PSF_0"])
+                self.assertEqual(hdul[0].header["NAXIS"], 0)
+                self.assertIsInstance(hdul["SCI_0"], fits.CompImageHDU)
+                self.assertIsInstance(hdul["VAR_0"], fits.CompImageHDU)
 
             # Read in the file and check that the values agree.
             work2 = WorkUnit.from_sharded_fits(filename="test_workunit.fits", directory=dir_name)

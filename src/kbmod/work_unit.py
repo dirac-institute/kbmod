@@ -705,7 +705,8 @@ class WorkUnit:
             1 or "metadata" - The data provenance metadata
             2 or "kbmod_config" - The search parameters
         Individual Image File:
-            Image extensions for the science layer ("SCI_i"),
+            0 - Empty primary
+            1+ - Image extensions for the science layer ("SCI_i"),
             variance layer ("VAR_i"), mask layer ("MSK_i"), and
             PSF ("PSF_i") of each image.
 
@@ -748,7 +749,7 @@ class WorkUnit:
             obstime = self.im_stack.times[i]
             c_indices = self._per_image_indices[i]
             n_indices = len(c_indices)
-            sub_hdul = fits.HDUList()
+            sub_hdul = new_shard_hdul()
 
             # Append all of the image data to the sub_hdul. We create
             # the mask layer because we do not store it in the image stack.
@@ -1066,6 +1067,22 @@ def load_layered_image_from_shard(file_path):
 # ------------------------------------------------------------------
 # --- Utility functions for saving/loading image data --------------
 # ------------------------------------------------------------------
+
+
+def new_shard_hdul():
+    """Create the HDU list for one image shard, starting with an empty primary.
+
+    The empty primary keeps the science layer a compressed extension. Without it
+    the layout depends on the Astropy version: 7.0 and later turn a
+    `~astropy.io.fits.CompImageHDU` appended to an empty list into an
+    uncompressed primary, while earlier versions insert this primary themselves.
+
+    Returns
+    -------
+    hdul : `astropy.io.fits.HDUList`
+        A list holding only an empty primary HDU.
+    """
+    return fits.HDUList([fits.PrimaryHDU()])
 
 
 def add_image_data_to_hdul(

@@ -9,6 +9,7 @@ from kbmod.core.image_stack_py import ImageStackPy
 from kbmod.search import KB_NO_DATA
 from kbmod.work_unit import (
     add_image_data_to_hdul,
+    new_shard_hdul,
     read_image_data_from_hdul,
     WorkUnit,
 )
@@ -871,7 +872,7 @@ def _write_images_to_shard(
         the base filename to use for the shard.
     """
     n_indices = len(indices)
-    sub_hdul = fits.HDUList()
+    sub_hdul = new_shard_hdul()
 
     # Append all of the image data to the sub_hdul.
     add_image_data_to_hdul(
