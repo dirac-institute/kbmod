@@ -1,6 +1,7 @@
 import numpy as np
 import pathlib
 import unittest
+from unittest.mock import patch
 
 from kbmod.core.image_stack_py import ImageStackPy
 from kbmod.fake_data.fake_data_creator import create_fake_times, FakeDataSet
@@ -163,6 +164,65 @@ class test_stamp_filters(unittest.TestCase):
         self.assertTrue(np.allclose(keep["coadd_mean_2015-04-18"][1], np.full((3, 3), 5.0 / 3.0)))
         self.assertTrue(np.allclose(keep["coadd_mean_2015-04-19"][1], np.full((3, 3), 5.0)))
         self.assertTrue(np.allclose(keep["coadd_mean_2015-04-20"][1], np.full((3, 3), 8.0)))
+
+    def test_make_coadds_batched(self):
+        """Check that the coadds match those computed one trajectory at a time."""
+        rng = np.random.default_rng(100)
+        num_res = 23
+        trj_list = [
+            Trajectory(
+                int(rng.integers(-5, 30)),
+                int(rng.integers(-5, 40)),
+                float(rng.uniform(-3.0, 3.0)),
+                float(rng.uniform(-3.0, 3.0)),
+            )
+            for _ in range(num_res)
+        ]
+        obs_valid = rng.random((num_res, self.image_count)) > 0.3
+        obs_valid[3, 1:] = False
+
+        stack = self.ds.stack_py
+        stack.sci[2][10:20, 5:15] = np.nan
+        stack.var[4][0:12, 8:20] = np.nan
+        coadd_types = ["sum", "mean", "median", "weighted"]
+
+        keep = Results.from_trajectories(trj_list)
+        keep.update_obs_valid(obs_valid, drop_empty_rows=False)
+        with patch("kbmod.filters.stamp_filters._MAX_BLOCK_PIXELS", 5 * self.image_count * 7 * 7):
+            append_coadds(keep, stack, coadd_types, 3, nightly=True)
+
+        days = np.array([f"_{mjd_to_day(t)}" for t in stack.times])
+        xvals = predict_pixel_locations(stack.zeroed_times, keep["x"], keep["vx"], as_int=True)
+        yvals = predict_pixel_locations(stack.zeroed_times, keep["y"], keep["vy"], as_int=True)
+        for idx in range(num_res):
+            for day in ["", *np.unique(days)]:
+                use = obs_valid[idx] if day == "" else obs_valid[idx] & (days == day)
+                if not np.any(use):
+                    for coadd_type in coadd_types:
+                        self.assertTrue(np.all(keep[f"coadd_{coadd_type}{day}"][idx] == 0.0))
+                    continue
+
+                sci = extract_stamp_stack(stack.sci, xvals[idx], yvals[idx], 3, to_include=use)
+                var = extract_stamp_stack(stack.var, xvals[idx], yvals[idx], 3, to_include=use)
+                sci = np.asarray(sci)
+                var = np.asarray(var)
+                expected = {
+                    "sum": coadd_sum(sci),
+                    "mean": coadd_mean(sci),
+                    "median": coadd_median(sci),
+                    "weighted": coadd_weighted(sci, var),
+                }
+                for coadd_type in coadd_types:
+                    result = keep[f"coadd_{coadd_type}{day}"][idx]
+                    self.assertTrue(np.array_equal(result, expected[coadd_type].astype(np.float32)))
+
+        # The size of the batches does not change the results.
+        keep2 = Results.from_trajectories(trj_list)
+        keep2.update_obs_valid(obs_valid, drop_empty_rows=False)
+        append_coadds(keep2, stack, coadd_types, 3, nightly=True)
+        for col in keep.colnames:
+            if col.startswith("coadd_"):
+                self.assertTrue(np.array_equal(keep[col], keep2[col]))
 
     def test_append_coadds(self):
         # Create trajectories to test: 0) known good, 1) completely wrong

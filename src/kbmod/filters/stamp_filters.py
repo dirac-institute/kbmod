@@ -16,6 +16,7 @@ from kbmod.core.stamp_utils import (
     coadd_median,
     coadd_sum,
     coadd_weighted,
+    extract_stamp_block,
     extract_stamp_stack,
 )
 from kbmod.search import DebugTimer, Logging
@@ -23,6 +24,9 @@ from kbmod.trajectory_utils import predict_pixel_locations
 from kbmod.util_functions import mjd_to_day
 
 logger = Logging.getLogger(__name__)
+
+# The most stamp pixels to hold in memory at once when computing coadds.
+_MAX_BLOCK_PIXELS = 2**22
 
 MODEL_TYPES = {
     "resnet18": models.resnet18,
@@ -118,52 +122,47 @@ def append_coadds(result_data, im_stack, coadd_types, radius, valid_only=True, n
             coadd_str = f"coadd_{coadd_type}{day}"
             result_data.table[coadd_str] = np.zeros((num_res, width, width), dtype=np.float32)
 
-    # Loop through each trajectory generating the coadds.  We extract the stamp stack once
-    # for each trajectory and compute all the coadds from that stack.
-    to_include = np.full(len(times), True)
-    for idx in range(num_res):
-        # If we are only using valid observations, retrieve those and filter the day strings.
-        if valid_only:
-            to_include = result_data["obs_valid"][idx]
-        sci_stack = extract_stamp_stack(
-            im_stack.sci, xvals[idx, :], yvals[idx, :], radius, to_include=to_include
+    # Loop through the trajectories in batches. We extract the stamps once for each batch
+    # (as NaNs at the times that are not used) and compute all the coadds from that block.
+    num_times = len(times)
+    if valid_only:
+        to_include = np.asarray(result_data["obs_valid"], dtype=bool)
+    else:
+        to_include = np.full((num_res, num_times), True)
+    batch_size = max(1, _MAX_BLOCK_PIXELS // max(1, num_times * width * width))
+
+    for start in range(0, num_res, batch_size):
+        batch = slice(start, min(start + batch_size, num_res))
+        sci_block = extract_stamp_block(
+            im_stack.sci, xvals[batch], yvals[batch], radius, to_include=to_include[batch]
         )
-        sci_stack = np.asanyarray(sci_stack)
 
         # Only generate the variance stamps if we need them for a weighted co-add.
+        var_block = None
         if "weighted" in coadd_types:
-            var_stack = extract_stamp_stack(
-                im_stack.var, xvals[idx, :], yvals[idx, :], radius, to_include=to_include
+            var_block = extract_stamp_block(
+                im_stack.var, xvals[batch], yvals[batch], radius, to_include=to_include[batch]
             )
-            var_stack = np.asanyarray(var_stack)
 
-        # Do overall coadds.
-        if "mean" in coadd_types:
-            result_data[f"coadd_mean"][idx][:, :] = coadd_mean(sci_stack)
-        if "median" in coadd_types:
-            result_data[f"coadd_median"][idx][:, :] = coadd_median(sci_stack)
-        if "sum" in coadd_types:
-            result_data[f"coadd_sum"][idx][:, :] = coadd_sum(sci_stack)
-        if "weighted" in coadd_types:
-            result_data[f"coadd_weighted"][idx][:, :] = coadd_weighted(sci_stack, var_stack)
-
-        # Do nightly coadds if needed.
-        for day in days_to_use:
-            # Find the valid days that match the current string.
-            day_mask = day == day_strs[to_include]
-            sci_day = sci_stack[day_mask]
+        # Do overall coadds and then the nightly coadds if needed.
+        for day in ["", *days_to_use]:
+            sci_day = sci_block
+            var_day = var_block
+            if day != "":
+                # Find the times that match the current string.
+                day_mask = day == day_strs
+                sci_day = sci_block[:, day_mask]
+                if var_block is not None:
+                    var_day = var_block[:, day_mask]
 
             if "mean" in coadd_types:
-                result_data[f"coadd_mean{day}"][idx][:, :] = coadd_mean(sci_day)
+                result_data[f"coadd_mean{day}"][batch] = coadd_mean(sci_day)
             if "median" in coadd_types:
-                result_data[f"coadd_median{day}"][idx][:, :] = coadd_median(sci_day)
+                result_data[f"coadd_median{day}"][batch] = coadd_median(sci_day)
             if "sum" in coadd_types:
-                result_data[f"coadd_sum{day}"][idx][:, :] = coadd_sum(sci_day)
+                result_data[f"coadd_sum{day}"][batch] = coadd_sum(sci_day)
             if "weighted" in coadd_types:
-                result_data[f"coadd_weighted{day}"][idx][:, :] = coadd_weighted(
-                    sci_day,
-                    var_stack[day_mask],
-                )
+                result_data[f"coadd_weighted{day}"][batch] = coadd_weighted(sci_day, var_day)
 
     stamp_timer.stop()
 
