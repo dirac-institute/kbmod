@@ -14,6 +14,7 @@ import numpy as np
 import kbmod.search as kb
 from kbmod.configuration import SearchConfiguration
 from kbmod.fake_data.fake_data_creator import FakeDataSet, create_fake_times
+from kbmod.filters.clustering_grid import apply_trajectory_grid_filter
 from kbmod.results import Results, ResultsStreamWriter
 from kbmod.run_search import SearchRunner
 from kbmod.search import Trajectory
@@ -135,18 +136,27 @@ class TestStreamingResults(unittest.TestCase):
         self.assertEqual(len(returned), 0)
         self.assertEqual(returned.table.meta["streamed_rows"], len(stock))
 
-        chunked, _ = self._run("chunked", chunked_near_dup=True)
-        self._assert_same_tables(stock, chunked)
+    def test_near_duplicate_filter_matches_list_based(self):
+        """The runner gives the same table as it would with the list-based near-duplicate filter."""
 
-        both, _ = self._run("both", streaming_results=True, chunked_near_dup=True)
-        self._assert_same_tables(stock, both)
+        def list_based(x, y, vx, vy, lh, bin_width, max_dt):
+            trjs = [
+                Trajectory(int(x[i]), int(y[i]), float(vx[i]), float(vy[i]), 1.0, float(lh[i]), 5)
+                for i in range(len(x))
+            ]
+            _, indices = apply_trajectory_grid_filter(trjs, bin_width, max_dt)
+            return np.array(indices, dtype=np.int64)
+
+        stock, _ = self._run("columns")
+        self.assertGreater(len(stock), 0)
+        with mock.patch("kbmod.run_search.apply_trajectory_grid_filter_columns", list_based):
+            listed, _ = self._run("listed")
+        self._assert_same_tables(listed, stock)
 
     @unittest.skipIf(not kb.HAS_CUDA, "Skipping test (no GPU detected)")
     def test_modes_match_default_gpu_resident(self):
         stock, _ = self._run("stock_g")
-        everything, returned = self._run(
-            "all_g", gpu_resident_psi_phi=True, streaming_results=True, chunked_near_dup=True
-        )
+        everything, returned = self._run("all_g", gpu_resident_psi_phi=True, streaming_results=True)
         self._assert_same_tables(stock, everything)
         self.assertEqual(returned.table.meta["streamed_rows"], len(stock))
 
@@ -178,7 +188,7 @@ class TestStreamingResults(unittest.TestCase):
         stock, _ = self._run("stock_b")
         out = self.dir / "batched.parquet"
         work = WorkUnit.from_sharded_fits("wu.fits", str(self.dir), lazy=False)
-        work.config = _make_config(out, streaming_results=True, chunked_near_dup=True)
+        work.config = _make_config(out, streaming_results=True)
         runner = SearchRunner()
         original = runner.load_and_filter_results
         size = len(stock) // 5
@@ -210,7 +220,7 @@ class TestStreamingResults(unittest.TestCase):
         wcs = make_fake_wcs(20.0, -5.0, 60, 72, deg_per_pixel=0.001)
         expected = dict(wcs.to_header(relax=True))
         cases = (
-            ("wcs_stream", {"streaming_results": True, "chunked_near_dup": True}),
+            ("wcs_stream", {"streaming_results": True}),
             ("wcs_stream_empty", {"streaming_results": True, "lh_level": 1.0e9}),
         )
         for name, flags in cases:
@@ -233,7 +243,7 @@ class TestStreamingResults(unittest.TestCase):
         self.assertGreater(size, 0)  # Enough rows for several batches.
         self._run_batched("cls_stock_b", size)
         self._run("cls_stream", streaming_results=True)
-        streamed, _ = self._run_batched("cls_stream_b", size, streaming_results=True, chunked_near_dup=True)
+        streamed, _ = self._run_batched("cls_stream_b", size, streaming_results=True)
         datatype, serialized = self._footer("cls_stock")
         self.assertIsNotNone(serialized)
         self.assertIn("psi_curve", serialized)
@@ -391,7 +401,7 @@ class TestStreamingResults(unittest.TestCase):
 
     def test_conflicting_settings_are_rejected(self):
         out = self.dir / "c.parquet"
-        self.assertTrue(_make_config(out, streaming_results=True, chunked_near_dup=True).validate())
+        self.assertTrue(_make_config(out, streaming_results=True).validate())
         for bad in (
             {"streaming_results": True, "do_clustering": True},
             {"streaming_results": True, "max_results": 100},

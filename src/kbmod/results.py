@@ -1395,7 +1395,19 @@ class ResultsStreamWriter:
         )
 
     def write(self, results):
-        """Append one batch of results. The batch is modified in place and should be discarded."""
+        """Append one batch of results to the output file.
+
+        Parameters
+        ----------
+        results : `Results`
+            The batch of results to append. It is modified in place and should
+            be discarded afterwards.
+
+        Raises
+        ------
+        Raises a ValueError if the writer is closed or if the batch's columns or
+        types differ from those of the first batch.
+        """
         import pyarrow.parquet as pq
 
         if self._closed:
@@ -1406,18 +1418,29 @@ class ResultsStreamWriter:
             if self._empty_template is None:
                 self._empty_template = results
             return
+
+        # Convert the batch into an arrow table exactly as the standard writer would store it.
+        # The standard writer only writes files, so the batch is written to a temporary parquet
+        # file, read back as an arrow table, and the temporary file is deleted. This gives the
+        # batch the same columns, types and table meta data as a single-shot write.
         try:
             self._write_single(self._as_extended(results), self._batch_path)
             arrow_table = pq.read_table(self._batch_path)
         finally:
             self._batch_path.unlink(missing_ok=True)
+
         if self._writer is None:
+            # The first batch opens the output file and fixes its schema, including the
+            # table meta data stored with the schema.
             self._schema = arrow_table.schema
             self._writer = pq.ParquetWriter(self._partial, self._schema, version="2.4")
         else:
+            # Later batches must match the first one. Only the first batch's meta data is kept.
             arrow_table = arrow_table.replace_schema_metadata(self._schema.metadata)
             if not arrow_table.schema.equals(self._schema):
                 raise ValueError("Result batch columns or types changed while streaming results.")
+
+        # Append this batch (and only this batch) to the open file as a new row group.
         self._writer.write_table(arrow_table)
         self.num_rows += arrow_table.num_rows
         self.num_batches += 1
@@ -1427,7 +1450,14 @@ class ResultsStreamWriter:
 
         If no rows were written an empty table is still produced: with the columns
         of a filtered batch when batches were seen but every row was filtered out,
-        and otherwise ``empty_results`` as it is (no candidates at all)."""
+        and otherwise ``empty_results`` as it is (no candidates at all).
+
+        Parameters
+        ----------
+        empty_results : `Results`, optional
+            The table to write if no batch was ever passed to ``write``. If None,
+            an empty `Results` is written. Ignored when any batch was seen.
+        """
         if self._closed:
             return
         self._closed = True

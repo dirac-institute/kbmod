@@ -283,7 +283,10 @@ _SUPPORTED_PARAMS = [
     _ParamInfo(
         name="near_dup_thresh",
         default_value=10,
-        description="The threshold for considering two observations as near duplicates (in pixels).",
+        description=(
+            "The threshold for considering two observations as near duplicates (in pixels). "
+            "Results with a NaN likelihood are dropped by this filter."
+        ),
         section="filtering",
         validate_func=lambda x: isinstance(x, int),
     ),
@@ -401,17 +404,6 @@ _SUPPORTED_PARAMS = [
             " is applied."
         ),
         section="other",
-    ),
-    _ParamInfo(
-        name="chunked_near_dup",
-        default_value=False,
-        description=(
-            "If True, run the near-duplicate prefilter (near_dup_thresh) on columns of the raw "
-            "results instead of on a list of every result. Gives the same rows in the same order "
-            "with lower peak host memory, except that results with a NaN likelihood are dropped."
-        ),
-        section="filtering",
-        validate_func=lambda x: isinstance(x, bool),
     ),
     _ParamInfo(
         name="streaming_results",
