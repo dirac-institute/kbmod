@@ -78,9 +78,10 @@ class test_reprojection(unittest.TestCase):
                         primary = io.BytesIO()
                         fits.PrimaryHDU(hdus[1].data, header=science).writeto(primary)
                         legacy = root / f"{i}_old"
-                        legacy.write_bytes(
-                            primary.getvalue() + shard.read_bytes()[hdus.fileinfo(2)["hdrLoc"] :]
-                        )
+                        # Astropy 7.0.0 cannot give file offsets for a compressed image HDU.
+                        with fits.open(shard, disable_image_compression=True) as raw:
+                            offset = raw.fileinfo(2)["hdrLoc"]
+                        legacy.write_bytes(primary.getvalue() + shard.read_bytes()[offset:])
                         fits.append(legacy, hdus[1].data, header=science)
                     with fits.open(legacy) as hdus:
                         self.assertEqual([hdu.name for hdu in hdus], names[1:] + names[1:2])
