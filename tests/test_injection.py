@@ -10,11 +10,19 @@ from kbmod.reprojection_utils import correct_parallax_geometrically_vectorized
 from kbmod.search import Trajectory
 from kbmod.injection import generate_injection_catalog, inject_sources_into_ic, match_injection_results
 from kbmod.results import Results
+from kbmod.standardizers import ButlerStandardizer
 from astropy.wcs import WCS
 from astropy.coordinates import SkyCoord
 import astropy.units as u
 
-from utils import DECamImdiffFactory, MockButler, MockVisitInjectConfig, MockVisitInjectTask
+from utils import (
+    DatasetId,
+    dafButler,
+    DECamImdiffFactory,
+    MockButler,
+    MockVisitInjectConfig,
+    MockVisitInjectTask,
+)
 
 
 class TestInjectionCatalog(unittest.TestCase):
@@ -204,6 +212,50 @@ class TestInjectionCatalog(unittest.TestCase):
                     vy_i = (ys[i + 1] - ys[i]) / dt_i
                     self.assertAlmostEqual(vx_computed, vx_i, places=3)
                     self.assertAlmostEqual(vy_computed, vy_i, places=3)
+
+
+class TestButlerInjectionWCS(unittest.TestCase):
+    @mock.patch.dict("sys.modules", {"lsst.daf.butler": dafButler})
+    @mock.patch("kbmod.injection.HAS_LSST", True)
+    @mock.patch("kbmod.injection.VisitInjectConfig", MockVisitInjectConfig, create=True)
+    @mock.patch("kbmod.injection.VisitInjectTask", MockVisitInjectTask, create=True)
+    @mock.patch("kbmod.injection.DatasetId", create=True)
+    def test_reuse_fitted_wcs(self, dataset_id):
+        """A table-only collection must not refit during injection or WorkUnit conversion."""
+        dataset_id.side_effect = lambda value: DatasetId(int(value), fill_metadata=True)
+        butler = MockButler("/mock", use_header_dimensions=True)
+        std = ButlerStandardizer(dataset_id(7), butler=butler, config={"wcs_fallback_points": 100})
+        with mock.patch("numpy.random.rand", side_effect=np.random.RandomState(22).rand):
+            source = ImageCollection.fromStandardizers([std], fail_on_error=True)
+        saved = source.get_wcs(0)
+        self.assertIsNotNone(saved.sip)
+        catalog = Table(
+            dict(ra=source.data["ra"], dec=source.data["dec"], mag=[22.0], obstime=source.data["mjd_mid"])
+        )
+
+        # Recreate the input without any live standardizers, as after a table read.
+        restored = ImageCollection(source.data.copy())
+        with mock.patch.object(
+            ButlerStandardizer, "_fitWCSFallback", side_effect=AssertionError("unexpected refit")
+        ) as fit:
+            for ic in (restored, source):
+                injected, truth = inject_sources_into_ic(ic, catalog, butler)
+                self.assertEqual(len(truth), 1)
+                self.assertEqual(len(injected), 1)
+                self.assertGreater(injected.get_standardizer(0)["std"].exp.image.array.max(), 0)
+                # Mock-only objects cannot be serialized in the FITS metadata table.
+                injected.data.remove_columns(
+                    [c for c in injected.data.colnames if injected.data[c].dtype.kind == "O"]
+                )
+                wcs = injected.toWorkUnit(butler=butler).get_wcs(0)
+                self.assertEqual(wcs.pixel_shape, saved.pixel_shape)
+                self.assertEqual(wcs.to_header(relax=True), saved.to_header(relax=True))
+            wrong_shape = source.get_wcs(0)
+            wrong_shape.pixel_shape = (1, 2)
+            with mock.patch.object(restored, "get_wcs", return_value=wrong_shape):
+                with self.assertRaisesRegex(ValueError, "Stored WCS dimensions"):
+                    inject_sources_into_ic(restored, catalog, butler)
+            fit.assert_not_called()
 
 
 class TestInjectSources(unittest.TestCase):

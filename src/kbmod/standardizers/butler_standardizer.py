@@ -463,9 +463,10 @@ class ButlerStandardizer(Standardizer):
         observing_date -= offset
         return int(observing_date.strftime("%Y%m%d"))
 
-    def _fetch_meta(self):
+    def _fetch_meta(self, *, fitted_wcs=None):
         """Fetch metadata and any dataset components that do not
-        load the image or large amount of data.
+        load the image or large amount of data. When given a fitted_wcs
+        from this dataset's ImageCollection row, reuse it on the same grid.
 
         This resolves the majority of the metadata, temporal and
         spatial information required by KBMOD, which is stored
@@ -529,12 +530,14 @@ class ButlerStandardizer(Standardizer):
         # a copy.
         wcs_ref = self.ref.makeComponentRef("wcs")
         wcs = self.butler.get(wcs_ref)
-        # Always resample the WCS via SIP fit to the Rubin SkyWCS; the lossy
-        # getFitsMetadata() TAN-SIP export is not used. _fitWCSFallback sets
-        # pixel_shape=(naxis1,naxis2), so serialized NAXIS is correct.
-        n_rand_pts = self.config["wcs_fallback_points"]
-        sip_degree = self.config["wcs_fallback_sips_degree"]
-        self._wcs = self._fitWCSFallback(wcs, self._naxis1, self._naxis2, n_rand_pts, sip_degree)
+        if fitted_wcs is None:
+            # Fit the Rubin SkyWCS directly, avoiding its lossy TAN-SIP export.
+            n_rand_pts = self.config["wcs_fallback_points"]
+            sip_degree = self.config["wcs_fallback_sips_degree"]
+            fitted_wcs = self._fitWCSFallback(wcs, self._naxis1, self._naxis2, n_rand_pts, sip_degree)
+        elif fitted_wcs.pixel_shape != (self._naxis1, self._naxis2):
+            raise ValueError(f"Stored WCS dimensions do not match Butler dataset {self.ref.id}.")
+        self._wcs = fitted_wcs
 
         center_pt = bbox.getCenter()
         self._metadata["pixel_scale"] = wcs.getPixelScale(center_pt).asArcseconds()

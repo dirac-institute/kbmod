@@ -16,6 +16,7 @@ import kbmod.reprojection_utils
 from kbmod.filters.known_object_filters import KnownObjsMatcher
 from kbmod.image_collection import ImageCollection
 from kbmod.results import Results
+from kbmod.standardizers import ButlerStandardizer
 
 try:
     from lsst.daf.butler import DatasetId
@@ -225,7 +226,9 @@ def inject_sources_into_ic(
     Parameters
     ----------
     ic : `kbmod.ImageCollection`
-        Image collection to inject sources into.
+        Image collection to inject sources into. Each row's fitted WCS must
+        correspond to its Butler dataset. Injection preserves the detector
+        grid and reuses the fit when reconstructing the collection.
     catalog : `astropy.table.Table`
         Catalog of sources to inject.
     butler : `dafButler.Butler`
@@ -363,12 +366,19 @@ def inject_sources_into_ic(
     injected_cats = vstack(injected_cats)
 
     # Rebuild the standardizers with the new exposures
-    standardizers = ic.get_standardizers(butler=butler)
+    standardizers = ic.get_standardizers(idxs=range(len(ic)), butler=butler)
     new_standardizers = []
-    for std, ref, exp in zip(standardizers, references, exposures):
+    for i, (std, ref, exp) in enumerate(zip(standardizers, references, exposures)):
         new_std = copy.deepcopy(std["std"])
         new_std.exp = exp
         new_std.ref = ref
+        if isinstance(new_std, ButlerStandardizer):
+            if str(std["std"].ref.id) != str(ref.id):
+                raise ValueError(f"Standardizer does not match the injected dataset at row {i}.")
+            # A collection read from a table has the fit but no cached metadata.
+            # Still fetch the native timing, dimensions and other Butler fields.
+            if new_std._metadata is None:
+                new_std._fetch_meta(fitted_wcs=ic.get_wcs(i))
         new_standardizers.append(new_std)
 
     # Rebuild the ImageCollection from the new standardizers
